@@ -121,6 +121,22 @@ def load_day(date: str) -> dict:
     images = day_cache / "images"
     images.mkdir(exist_ok=True)
     zip_path = day_cache / "images.zip"
+    if not zip_path.exists():
+        # images.zip is kept only on the newest day.
+        try:
+            runs = list_dates()
+        except Exception:
+            runs = []
+        newest = runs[0]["date"] if runs else ""
+        if newest and newest != date:
+            try:
+                blob = http_get(raw_url(f"{newest}/images.zip.enc"))
+                enc_path = day_cache / "images.zip.enc"
+                enc_path.write_bytes(blob)
+                decrypt_file(enc_path, zip_path)
+            except HTTPError as exc:
+                if exc.code != 404:
+                    raise
     if zip_path.exists():
         with zipfile.ZipFile(zip_path) as zf:
             zf.extractall(images)

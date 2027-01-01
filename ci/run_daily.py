@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import alias_scraper as scraper  # noqa: E402
 import crypto_box  # noqa: E402
 import login as alias_login  # noqa: E402
+import resume  # noqa: E402
 from suchen import parse_suchen  # noqa: E402
 
 WORK = ROOT / ".work"
@@ -122,6 +123,17 @@ def searches_after_timeouts(cancelled_flags: list[bool], deadline_left: float) -
     return ran
 
 
+def stats_for(index: int, term: str, result: dict, saved: set) -> dict:
+    return {
+        "term": term,
+        "search": index,
+        "seen": result.get("seen", 0),
+        "saved": len(saved),
+        "checked_today": result.get("checked_today", result.get("products", 0)),
+        "reached_end": bool(result.get("reached_end")),
+    }
+
+
 def error_status_payload(reason: str, shot_exists: bool) -> dict:
     return {
         "status": "error",
@@ -150,6 +162,32 @@ def write_plain_outputs(rows: list[dict], image_dir: Path) -> None:
     for row in rows:
         row["image"] = Path(str(row.get("image") or "")).name
 
+    import thumb
+
+    used = []
+    for row in list(summary) + list(rows):
+        name = Path(str(row.get("image") or "")).name
+        if name and name not in used:
+            used.append(name)
+    renamed = {}
+    for name in used:
+        src = image_dir / name
+        if not src.exists():
+            continue
+        jpg_name = Path(name).with_suffix(".jpg").name
+        dest = image_dir / jpg_name
+        if src.suffix.lower() != ".jpg" or src.name != jpg_name:
+            thumb.write_thumb(src, dest)
+        elif src.resolve() != dest.resolve():
+            thumb.write_thumb(src, dest)
+        else:
+            thumb.write_thumb(src, dest)
+        renamed[name] = jpg_name
+    for row in summary:
+        row["image"] = renamed.get(Path(str(row.get("image") or "")).name, "")
+    for row in rows:
+        row["image"] = renamed.get(Path(str(row.get("image") or "")).name, "")
+
     with (PLAIN / "shoes.csv").open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=scraper.SUMMARY_FIELDS, extrasaction="ignore")
         writer.writeheader()
@@ -164,9 +202,10 @@ def write_plain_outputs(rows: list[dict], image_dir: Path) -> None:
 
     images_zip = PLAIN / "images.zip"
     with zipfile.ZipFile(images_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        if image_dir.exists():
-            for png in sorted(image_dir.glob("*.png")):
-                zf.write(png, arcname=png.name)
+        for name in sorted(set(renamed.values())):
+            path = image_dir / name
+            if path.exists():
+                zf.write(path, arcname=name)
 
 
 def encrypt_plain(key_file: Path, extra: dict[str, Path] | None = None) -> Path:
@@ -272,9 +311,36 @@ def main() -> int:
     log(f"Suchen: {len(searches)}")
     image_dir = WORK / "images"
     image_dir.mkdir(parents=True, exist_ok=True)
+    key_file = crypto_box.write_key_file(WORK / "secret", results_key)
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    token = os.environ.get("GITHUB_TOKEN", "")
+    previous = None
+    try:
+        if repo:
+            remote = f"https://github.com/{repo}.git"
+            auth = []
+            if token:
+                import base64
+                basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+                print(f"::add-mask::{basic}", flush=True)
+                auth = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
+            sha = resume.clone_results(remote, WORK / "results_clone", auth)
+            os.environ["ALIAS_RESULTS_SHA"] = sha or ""
+            if sha:
+                previous = resume.load_previous_from_dir(WORK / "results_clone", key_file, WORK / "previous")
+    except resume.ResumeError:
+        log("Altes Ergebnis konnte nicht geladen werden. Abbruch ohne Überschreiben.")
+        return 1
+    old_rows = list((previous or {}).get("rows") or [])
+    if previous and previous.get("images") and Path(previous["images"]).exists():
+        for image in Path(previous["images"]).iterdir():
+            if image.is_file():
+                shutil.copy2(image, image_dir / image.name)
+    log(f"Vorherige Schuhe: {len({(r.get('search_term'), r.get('sku')) for r in old_rows})}")
     all_rows: list[dict] = []
     products = 0
     partial = False
+    search_stats = []
 
     def progress(event: dict) -> None:
         # Counts only. No product names, SKUs, or prices.
@@ -299,6 +365,12 @@ def main() -> int:
         timer.daemon = True
         timer.start()
         try:
+            skip = set()
+            refresh = []
+            if scraper.is_all(count):
+                known = old_rows + all_rows
+                skip = resume.saved_skus(known, term)
+                refresh = resume.refresh_skus(known, term, dt.datetime.now().astimezone())
             result = scraper.scrape(
                 term,
                 count,
@@ -306,6 +378,8 @@ def main() -> int:
                 progress=progress,
                 image_dir=image_dir,
                 cancel=cancel,
+                skip_skus=skip,
+                refresh_skus=refresh,
             )
         except Exception as exc:
             partial = True
@@ -314,6 +388,7 @@ def main() -> int:
             products = len({r.get("sku") for r in all_rows if r.get("sku")})
             last_reason = str(exc) if str(exc) else f"Suche {index} fehlgeschlagen."
             alias_login.screenshot(SHOT)
+            search_stats.append(stats_for(index, term, partial_result, skip if scraper.is_all(count) else set()))
             log(f"Suche {index}/{len(searches)} ohne vollständiges Ergebnis, weiter mit der nächsten.")
             continue
         finally:
@@ -324,17 +399,32 @@ def main() -> int:
             partial = True
             last_reason = f"Suche {index} hat ihren Zeitanteil aufgebraucht."
             alias_login.screenshot(SHOT)
+            search_stats.append(stats_for(index, term, result, skip if scraper.is_all(count) else set()))
             log(f"Suche {index}/{len(searches)} hat ihren Zeitanteil aufgebraucht, weiter mit der nächsten.")
             continue
-        if not result.get("products"):
+        if not result.get("products") and not result.get("skipped_recent"):
             partial = True
             last_reason = f"Suche {index} ohne Treffer."
             alias_login.screenshot(SHOT)
+            search_stats.append(stats_for(index, term, result, set()))
             log(f"Suche {index}/{len(searches)} ohne Treffer, weiter mit der nächsten.")
             continue
+        search_stats.append(stats_for(index, term, result, skip if scraper.is_all(count) else set()))
+        log(
+            f"Suche {index}/{len(searches)}: gesehen {result.get('seen', 0)}, "
+            f"aktuell {result.get('skipped_recent', 0)}, ende {1 if result.get('reached_end') else 0}"
+        )
+        if result.get("reached_end") is False and scraper.is_all(count):
+            partial = True
         log(f"Suche {index}/{len(searches)} fertig: {result.get('products', 0)} Schuhe")
 
-    products = len({r.get("sku") for r in all_rows if r.get("sku")})
+    merged = resume.merge_rows(
+        old_rows,
+        all_rows,
+        [term for term, _count in searches],
+        dt.datetime.now().astimezone(),
+    )
+    products = len({resume.shoe_key(r) for r in merged if r.get("sku") or r.get("product_name")})
     status = run_status(products, partial)
     if status == "error":
         alias_login.screenshot(SHOT)
@@ -342,16 +432,27 @@ def main() -> int:
         save_failure(results_key, reason, "Kein Schuh gelesen.")
         return 1
 
-    write_plain_outputs(all_rows, image_dir)
+    write_plain_outputs(merged, image_dir)
     status_payload = {
         "status": status,
         "products": products,
         "searches": len(searches),
         "date": berlin_today(),
+        "search_stats": search_stats,
     }
-    (PLAIN / "status.json").write_text(json.dumps(status_payload), encoding="utf-8")
-    key_file = crypto_box.write_key_file(WORK / "secret", results_key)
-    enc_dir = encrypt_plain(key_file, {"status.json.enc": PLAIN / "status.json"})
+    extra = {"status.json.enc": PLAIN / "status.json"}
+    new_today = sum(item.get("checked_today", 0) for item in search_stats)
+    if new_today == 0 and last_reason:
+        status_payload["status"] = "partial"
+        status_payload["message"] = last_reason
+        status_payload["image"] = "failure.png" if SHOT.exists() else ""
+        if SHOT.exists():
+            shutil.copy2(SHOT, PLAIN / "failure.png")
+            # failure image is encrypted with the other outputs
+    (PLAIN / "status.json").write_text(json.dumps(status_payload, ensure_ascii=False), encoding="utf-8")
+    if (PLAIN / "failure.png").exists() and new_today == 0 and last_reason:
+        extra["failure.png.enc"] = PLAIN / "failure.png"
+    enc_dir = encrypt_plain(key_file, extra)
     publish(berlin_today(), enc_dir, status_payload["status"], products, len(searches))
     log(f"Fertig: {products} Schuhe, {len(searches)} Suchen")
     return exit_code_for(status)

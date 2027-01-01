@@ -337,12 +337,12 @@ class Handler(BaseHTTPRequestHandler):
             if not allowed:
                 self.send_error(403)
                 return
-            if not fp.exists() or fp.suffix.lower() != ".png":
+            if not fp.exists() or fp.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
                 self.send_error(404)
                 return
             data = fp.read_bytes()
             self.send_response(200)
-            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Type", "image/jpeg" if fp.suffix.lower() in {".jpg", ".jpeg"} else "image/png")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)

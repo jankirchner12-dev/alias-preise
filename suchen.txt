@@ -2,4 +2,6 @@
 # Anzahl ist eine Zahl oder alle (alle Treffer, Sicherheitsgrenze 500)
 # Beispiel:
 # jordan 1; alle
-vans; 10
+vans; alle
+Nike; alle
+adidas; alle

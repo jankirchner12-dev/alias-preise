@@ -179,6 +179,83 @@ def is_login_form(nodes: list[Node]) -> bool:
     return bool(edit_fields(nodes))
 
 
+def is_currency_dialog(nodes: list[Node]) -> bool:
+    return "view local currency" in labels(nodes).lower()
+
+
+def update_later_node(nodes: list[Node]) -> Node | None:
+    """The only currency action this run may tap. Never 'Update to EUR'."""
+    for node in nodes:
+        if node.label.lower() == "update later":
+            return node
+    return None
+
+
+def has_alias_header(nodes: list[Node]) -> bool:
+    for node in nodes:
+        if node.label.lower() == "alias" and node.y1 < 500:
+            return True
+    return False
+
+
+def is_home(nodes: list[Node]) -> bool:
+    """Logged-in start page. The currency dialog may still cover it."""
+    if edit_fields(nodes):
+        return False
+    blob = labels(nodes).lower()
+    if "sign in" in blob:
+        return False
+    return (
+        has_alias_header(nodes)
+        or "finish account setup" in blob
+        or "start listing" in blob
+    )
+
+
+def is_known_screen(nodes: list[Node]) -> bool:
+    if is_currency_dialog(nodes) or is_home(nodes) or is_search(nodes):
+        return True
+    if is_login_form(nodes) or is_onboarding(nodes) or needs_verification(nodes):
+        return True
+    texts = {node.text for node in nodes}
+    if "INFO" in texts and "SELL" in texts:
+        return True
+    blob = labels(nodes).lower()
+    if "permission" in blob or blob.strip() in {"allow", "while using the app"}:
+        return True
+    return False
+
+
+def is_unknown_dialog(nodes: list[Node]) -> bool:
+    if not nodes or is_known_screen(nodes):
+        return False
+    return True
+
+
+def login_succeeded(nodes: list[Node]) -> bool:
+    if is_currency_dialog(nodes) or is_unknown_dialog(nodes):
+        return False
+    if edit_fields(nodes) and not is_search(nodes):
+        return False
+    if "sign in" in labels(nodes).lower():
+        return False
+    return is_home(nodes) or is_search(nodes)
+
+
+def dismiss_currency(nodes: list[Node]) -> bool:
+    if not is_currency_dialog(nodes):
+        return False
+    later = update_later_node(nodes)
+    if later is None:
+        raise LoginError(
+            "Währungsfenster ohne „Update Later“. Abbruch, es wird nichts an der Währung geändert."
+        )
+    if later.label.lower() != "update later":
+        raise LoginError("Abbruch: unerwartete Währungsschaltfläche.")
+    tap(later)
+    return True
+
+
 def needs_verification(nodes: list[Node]) -> bool:
     blob = labels(nodes).lower()
     return any(marker in blob for marker in VERIFY_MARKERS)
@@ -342,7 +419,13 @@ def wait_for_login_screen(tmp: Path, shot: Path, timeout: float = 120) -> list[N
         nodes = dump_nodes(tmp)
         if dismiss_permissions(nodes):
             continue
-        if is_onboarding(nodes) or is_search(nodes) or edit_fields(nodes):
+        if (
+            is_onboarding(nodes)
+            or is_search(nodes)
+            or edit_fields(nodes)
+            or is_home(nodes)
+            or is_currency_dialog(nodes)
+        ):
             screenshot(shot)
             return nodes
         time.sleep(2)
@@ -403,16 +486,28 @@ def finish_submit(tmp: Path, shot: Path, timeout: float = 12) -> None:
                 "Alias verlangt einen Bestätigungscode oder eine zusätzliche Prüfung. "
                 "Der Lauf wurde abgebrochen."
             )
-        if is_search(nodes) and not is_onboarding(nodes):
+        if is_currency_dialog(nodes):
+            dismiss_currency(nodes)
+            time.sleep(1.2)
+            continue
+        if login_succeeded(nodes):
             print("Anmeldung erfolgreich.")
             return
-        if not is_login_form(nodes) and not is_onboarding(nodes):
-            # Page changed, search UI may still be loading.
+        if is_unknown_dialog(nodes):
+            # A loading frame can look unfamiliar. Only abort if it stays.
             time.sleep(1.0)
             nodes = dump_nodes(tmp)
-            if is_search(nodes) and not is_onboarding(nodes):
+            if is_currency_dialog(nodes):
+                continue
+            if login_succeeded(nodes):
                 print("Anmeldung erfolgreich.")
                 return
+            if is_unknown_dialog(nodes):
+                screenshot(shot)
+                raise LoginError(
+                    "Unbekanntes Fenster nach der Anmeldung. "
+                    "Es wurde nichts angetippt."
+                )
         time.sleep(1.0)
     screenshot(shot)
     nodes = dump_nodes(tmp)
@@ -425,6 +520,10 @@ def finish_submit(tmp: Path, shot: Path, timeout: float = 12) -> None:
         raise LoginError(
             "Sign-In-Button gedrückt, aber Anmeldeseite noch sichtbar – "
             "Login fehlgeschlagen oder falsche Zugangsdaten"
+        )
+    if is_unknown_dialog(nodes):
+        raise LoginError(
+            "Unbekanntes Fenster nach der Anmeldung. Es wurde nichts angetippt."
         )
     raise LoginError("Anmeldung hat den Suchbildschirm nicht erreicht. Unerwarteter App-Zustand.")
 
@@ -444,13 +543,21 @@ def login(email: str, password: str, work: Path) -> None:
     tmp = work / "ui.xml"
     shot = work / "login_state.png"
     nodes = wait_for_login_screen(tmp, shot)
-    if is_search(nodes) and not is_onboarding(nodes):
+    if is_currency_dialog(nodes):
+        dismiss_currency(nodes)
+        time.sleep(1.2)
+        nodes = dump_nodes(tmp)
+    if login_succeeded(nodes):
         print("Alias ist bereits angemeldet.")
         return
 
     if is_onboarding(nodes):
         nodes = open_sign_in(tmp, shot)
-        if is_search(nodes) and not is_onboarding(nodes):
+        if is_currency_dialog(nodes):
+            dismiss_currency(nodes)
+            time.sleep(1.2)
+            nodes = dump_nodes(tmp)
+        if login_succeeded(nodes):
             print("Alias ist bereits angemeldet.")
             return
 
@@ -467,12 +574,21 @@ def login(email: str, password: str, work: Path) -> None:
                 "Alias verlangt einen Bestätigungscode oder eine zusätzliche Prüfung. "
                 "Der Lauf wurde abgebrochen."
             )
-        if is_search(nodes) and not is_onboarding(nodes):
+        if is_currency_dialog(nodes):
+            dismiss_currency(nodes)
+            time.sleep(1.2)
+            continue
+        if login_succeeded(nodes):
             print("Anmeldung erfolgreich.")
             return
         if is_onboarding(nodes):
             nodes = open_sign_in(tmp, shot)
             continue
+        if is_unknown_dialog(nodes) and (typed_email or typed_password):
+            screenshot(shot)
+            raise LoginError(
+                "Unbekanntes Fenster nach der Anmeldung. Es wurde nichts angetippt."
+            )
 
         fields = edit_fields(nodes)
         mail = email_field(nodes)

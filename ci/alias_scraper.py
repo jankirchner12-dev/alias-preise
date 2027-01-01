@@ -204,15 +204,33 @@ def ensure_app() -> None:
 
 
 def goto_search(tmp: Path) -> list[Node]:
+    import login as alias_login
+
     ensure_app()
     for _ in range(8):
         nodes = dump_nodes(tmp)
-        if is_login(nodes):
+        login_nodes = alias_login.dump_nodes(tmp)
+        if alias_login.is_currency_dialog(login_nodes):
+            try:
+                alias_login.dismiss_currency(login_nodes)
+            except alias_login.LoginError as exc:
+                alias_login.screenshot(tmp.parent / "login_state.png")
+                raise ScrapeError(str(exc)) from exc
+            pause(1.2)
+            continue
+        if alias_login.is_unknown_dialog(login_nodes):
+            alias_login.screenshot(tmp.parent / "login_state.png")
+            raise ScrapeError(
+                "Unbekanntes Fenster in der Alias-App. Es wurde nichts angetippt."
+            )
+        if is_login(nodes) and not alias_login.is_home(login_nodes):
             raise ScrapeError(
                 "Alias ist ausgeloggt. Bitte im Emulator selbst einloggen und erneut starten."
             )
         if is_search(nodes) and not is_product(nodes):
             return nodes
+        # Home page: open SEARCH only. Never START LISTING, Link Accounts,
+        # Add Payment Method, or Update to EUR.
         search_tab = find_text(nodes, "SEARCH")
         if search_tab and not is_product(nodes):
             tap(search_tab.cx, search_tab.cy)
@@ -231,9 +249,10 @@ def goto_search(tmp: Path) -> list[Node]:
             back()
             pause(1.2)
             continue
-        # Settings or account pages: go back, do not change anything.
-        back()
-        pause(1.0)
+        alias_login.screenshot(tmp.parent / "login_state.png")
+        raise ScrapeError(
+            "Unbekannte Seite in der Alias-App. Es wurde nichts angetippt."
+        )
     nodes = dump_nodes(tmp)
     if is_login(nodes):
         raise ScrapeError(

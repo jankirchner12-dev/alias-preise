@@ -281,11 +281,20 @@ def looks_like_sku(text: str) -> bool:
         return False
     if re.fullmatch(r"(?:19|20)\d{2}", t):
         return False
+    # Youth and kids sizes such as 6Y, 10C, 10.5C. Plain sizes are already rejected.
+    if re.fullmatch(r"\d{1,2}(?:\.5)?[A-Za-z]", t):
+        return False
+    # On Running and similar dotted SKUs, for example 61.98965.
+    if re.fullmatch(r"\d{2}\.\d{4,6}", t):
+        return True
     if not SKU_RE.match(t):
         return False
-    if not any(c.isdigit() for c in t) or not any(c.isalpha() for c in t):
+    if not any(c.isdigit() for c in t):
         return False
-    return True
+    if any(c.isalpha() for c in t):
+        return True
+    # Jordan and Puma SKUs are digits with a space, for example 554724 058.
+    return " " in t
 
 
 def parse_results(nodes: list[Node]) -> list[dict]:

@@ -29,12 +29,18 @@ POSITIVE = [
     "GW2871",
     "M2002RDC",
     "1201A789-020",
+    "554724 058",
+    "136064 140",
+    "397546 01",
+    "61.98965",
 ]
 NEGATIVE = [
     "Nike Dunk Low",
     "Vans Old Skool",
     "10.5",
     "10",
+    "6Y",
+    "10C",
     "$120",
     "€99",
     "2024",
@@ -90,6 +96,24 @@ class RunPolicyTests(unittest.TestCase):
         self.assertIn("cancel=cancel", source)
         self.assertIn("threading.Timer(budget, cancel.set)", source)
         self.assertIn("partial_result", source)
+
+    def test_first_search_timeout_still_runs_the_second(self):
+        source = (ROOT / "ci" / "run_daily.py").read_text(encoding="utf-8")
+        cancelled = source.split('if result.get("cancelled"):', 1)[1].split("if not result.get", 1)[0]
+        self.assertIn("continue", cancelled)
+        self.assertNotIn("break", cancelled)
+        ran = run_daily.searches_after_timeouts([True, False], deadline_left=100)
+        self.assertEqual(ran, [1, 2])
+
+    def test_empty_run_keeps_reason_and_screenshot_in_status(self):
+        payload = run_daily.error_status_payload("Suche 1 ohne Treffer.", shot_exists=True)
+        self.assertEqual(payload["status"], "error")
+        self.assertEqual(payload["message"], "Suche 1 ohne Treffer.")
+        self.assertEqual(payload["image"], "failure.png")
+        self.assertNotEqual(payload["message"], "Kein Schuh gelesen.")
+        source = (ROOT / "ci" / "run_daily.py").read_text(encoding="utf-8")
+        self.assertIn("alias_login.screenshot(SHOT)", source)
+        self.assertIn('save_failure(results_key, reason, "Kein Schuh gelesen.")', source)
 
 
 if __name__ == "__main__":

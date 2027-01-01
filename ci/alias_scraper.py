@@ -840,6 +840,7 @@ def scrape(
     image_dir: Optional[Path] = None,
     cancel=None,
     skip_skus=None,
+    refresh_skus=None,
 ) -> dict:
     global _active_cancel
     ctx = {
@@ -851,11 +852,12 @@ def scrape(
         "seen": 0,
         "skipped_recent": 0,
         "reached_end": False,
+        "checked_today": 0,
     }
     previous = _active_cancel
     _active_cancel = cancel
     try:
-        _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus or set())
+        _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus or set(), refresh_skus or [])
     except ScrapeCancelled:
         ctx["cancelled"] = True
     except Exception as exc:
@@ -884,6 +886,7 @@ def _result(term, max_items, ctx) -> dict:
         "seen": ctx.get("seen", 0),
         "skipped_recent": ctx.get("skipped_recent", 0),
         "reached_end": ctx.get("reached_end", False),
+        "checked_today": ctx.get("checked_today", 0),
     }
 
 
@@ -898,7 +901,7 @@ def wait_for_product(tmp: Path, timeout: float = 4.0) -> list[Node]:
     return nodes
 
 
-def _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus) -> None:
+def _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus, refresh_order) -> None:
     out_dir = Path(out_dir or (ROOT / "output"))
     out_dir.mkdir(parents=True, exist_ok=True)
     image_dir = Path(image_dir or (out_dir / "images"))
@@ -930,10 +933,13 @@ def _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus) -> No
         iterator = iter(cards)
 
     idx = 0
+    discovered = {}
     for idx, card in enumerate(iterator, 1):
         check_cancel()
         ctx["seen"] = idx
         order[card["sku"]] = idx
+        discovered[card["sku"]] = card
+        # First pass: only shoes that are not stored yet.
         if all_mode and card["sku"] in skip_skus:
             ctx["skipped_recent"] = ctx.get("skipped_recent", 0) + 1
             continue
@@ -1042,8 +1048,70 @@ def _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus) -> No
                 }
             )
         emit(rows=aggregate_shoes(records))
+        ctx["checked_today"] = ctx.get("checked_today", 0) + 1
         back()
         pause(1.3)
+
+    # Second pass, only if the list was finished and time remains:
+    # recheck stored shoes older than 7 days, oldest first.
+    if all_mode and not ctx.get("limit_reached"):
+        ctx["reached_end"] = True
+    if all_mode and refresh_order and ctx.get("reached_end"):
+        for sku in refresh_order:
+            check_cancel()
+            card = discovered.get(sku)
+            if card is None:
+                continue
+            if not open_all_card(tmp, card, order):
+                continue
+            nodes = wait_for_product(tmp)
+            if not is_product(nodes):
+                back()
+                pause(1.0)
+                continue
+            page_name = card.get("name") or ""
+            for n in nodes:
+                if not n.text or n.y1 < 700 or n.y1 > 1000:
+                    continue
+                if n.text in {"INFO", "SELL"} or n.text == card["sku"]:
+                    continue
+                if n.text.startswith("$") or n.text.startswith("€") or "%" in n.text:
+                    continue
+                if len(n.text) > 6:
+                    page_name = n.text
+                    break
+            img_name = f"{re.sub(r'[^A-Za-z0-9]+', '_', card['sku']).strip('_')}.png"
+            saved_image = save_image(image_dir / img_name, nodes)
+            open_sell_tab(tmp)
+            sizes = collect_sell_sizes(tmp)
+            now = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+            if not sizes:
+                sizes = [{"size": "", "sell_now": "", "sell_fast": "", "lowest": "", "max_profit": ""}]
+            for s in sizes:
+                records.append(
+                    {
+                        "timestamp": now,
+                        "search_term": term,
+                        "product_name": page_name,
+                        "sku": card["sku"],
+                        "size": s.get("size", ""),
+                        "hoechstgebot": s.get("sell_now", ""),
+                        "sell_now": s.get("sell_now", ""),
+                        "sell_fast": s.get("sell_fast", ""),
+                        "lowest": s.get("lowest", ""),
+                        "max_profit": s.get("max_profit", ""),
+                        "last_sold": card.get("last_sold", ""),
+                        "last_sold_size": card.get("last_sold_size", ""),
+                        "retail_price": "",
+                        "release_date": "",
+                        "colorway": "",
+                        "brand": "",
+                        "image": saved_image,
+                    }
+                )
+            ctx["checked_today"] = ctx.get("checked_today", 0) + 1
+            back()
+            pause(1.3)
 
     if all_mode:
         if idx == 0:

@@ -47,6 +47,10 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Pillow
+        if: steps.window.outputs.run == 'true'
+        run: pip install pillow==13.0.0
+
       - name: KVM freigeben
         if: steps.window.outputs.run == 'true'
         run: |

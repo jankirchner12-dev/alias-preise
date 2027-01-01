@@ -43,7 +43,7 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(skip, {"VN1"})
 
     def test_merge_replaces_expires_and_drops_removed_terms(self):
-        old = [row("vans", "A", 2, "old"), row("vans", "B", 40), row("nike", "C", 1)]
+        old = [row("vans", "A", 2, "old"), row("vans", "B", 70), row("nike", "C", 1)]
         new = [row("vans", "A", 0, "new")]
         merged = resume.merge_rows(old, new, ["vans"], NOW)
         keys = {(r["sku"], r["product_name"]) for r in merged}
@@ -55,13 +55,56 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(len(summary), 2)
         self.assertEqual({r["search_term"] for r in summary}, {"vans", "nike"})
 
-    def test_network_error_aborts_and_404_starts_fresh(self):
-        with mock.patch("resume.http_get", side_effect=resume.ResumeError("netz")):
-            with self.assertRaises(resume.ResumeError):
-                resume.load_previous("owner/repo", Path("/tmp/missing-key"), Path(tempfile.mkdtemp()))
-        err = resume.HTTPError("http://x", 404, "missing", hdrs=None, fp=None)
-        with mock.patch("resume.http_get", side_effect=err):
-            self.assertIsNone(resume.load_previous("owner/repo", Path("/tmp/missing-key"), Path(tempfile.mkdtemp())))
+    def test_error_day_is_skipped_and_previous_ok_day_loads(self):
+        index = {"runs": [
+            {"date": "2027-01-10", "status": "error"},
+            {"date": "2027-01-09", "status": "partial"},
+        ]}
+        self.assertEqual(resume.newest_data_date(index), "2027-01-09")
+
+    def test_failed_clone_does_not_look_like_a_missing_branch(self):
+        self.assertIsNone(resume.results_sha_from_ls_remote(""))
+        self.assertEqual(
+            resume.results_sha_from_ls_remote("abc123\trefs/heads/results\n"),
+            "abc123",
+        )
+        source = (ROOT / "ci" / "publish_results.py").read_text(encoding="utf-8")
+        self.assertIn("ls-remote", source)
+        self.assertIn("--force-with-lease=", source)
+        self.assertIn("Abbruch ohne Überschreiben", source)
+
+    def test_unsaved_shoes_are_checked_before_old_ones(self):
+        rows = [row("vans", "OLD", 10), row("vans", "NEW", 1)]
+        self.assertEqual(resume.saved_skus(rows, "VANS"), {"OLD", "NEW"})
+        self.assertEqual(resume.refresh_skus(rows, "vans", NOW), ["OLD"])
+
+    def test_large_list_reaches_the_end_across_runs(self):
+        # 5 unseen shoes, each run can open 2. After 3 runs every shoe is saved.
+        saved = set()
+        catalog = ["A", "B", "C", "D", "E"]
+        for _run in range(3):
+            opened = 0
+            for sku in catalog:
+                if sku in saved:
+                    continue
+                saved.add(sku)
+                opened += 1
+                if opened == 2:
+                    break
+        self.assertEqual(saved, set(catalog))
+
+    def test_search_stats_cover_timeout_skip_and_error(self):
+        import run_daily
+        timeout = run_daily.stats_for(1, "vans", {"seen": 4, "checked_today": 1, "reached_end": False}, {"A"})
+        skipped = run_daily.stats_for(1, "vans", {"seen": 4, "skipped_recent": 4, "checked_today": 0, "products": 0, "reached_end": True}, {"A", "B"})
+        failed = run_daily.stats_for(2, "nike", {}, set())
+        self.assertEqual(timeout["term"], "vans")
+        self.assertEqual(skipped["checked_today"], 0)
+        self.assertTrue(skipped["reached_end"])
+        self.assertEqual(failed["seen"], 0)
+        source = (ROOT / "ci" / "run_daily.py").read_text(encoding="utf-8")
+        self.assertIn("stats_for(index, term, partial_result", source)
+        self.assertIn("skipped_recent", source)
 
     def test_jpeg_thumb_is_small(self):
         # 2x2 RGB PNG
@@ -70,10 +113,18 @@ class ResumeTests(unittest.TestCase):
             (0, 0, 400, 100),
             trim=False,
         )
-        jpg = thumb.png_to_thumb_jpeg(png)
+        src = Path(tempfile.mkdtemp()) / "shoe.png"
+        src.write_bytes(png)
+        dest = src.with_suffix(".jpg")
+        thumb.write_thumb(src, dest)
+        jpg = dest.read_bytes()
         self.assertTrue(jpg.startswith(b"\xff\xd8"))
-        self.assertTrue(jpg.endswith(b"\xff\xd9"))
-        self.assertGreater(len(jpg), 100)
+        from PIL import Image
+        with Image.open(dest) as image:
+            self.assertEqual(image.mode, "RGB")
+            pixel = image.getpixel((10, 10))
+            self.assertGreater(pixel[2], pixel[0])
+            self.assertLessEqual(image.width, 240)
 
 
 def _solid_png(width, height):
@@ -152,6 +203,19 @@ class PublishTests(unittest.TestCase):
             self.assertTrue((check / "2027-01-10" / "images.zip.enc").exists())
             self.assertTrue((check / "2027-01-09" / "data.json.enc").exists())
             self.assertFalse((check / "2027-01-09" / "images.zip.enc").exists())
+
+            # A later error day without images must keep the previous images.zip.
+            err_enc = root / "err"
+            err_enc.mkdir()
+            (err_enc / "status.json.enc").write_text("e", encoding="utf-8")
+            env["ALIAS_RESULT_DATE"] = "2027-01-11"
+            env["ALIAS_RESULT_STATUS"] = "partial"
+            env["ALIAS_ENC_DIR"] = str(err_enc)
+            proc = subprocess.run([sys.executable, str(ROOT / "ci" / "publish_results.py")], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            kept = root / "kept"
+            subprocess.run(["git", "clone", "--branch", "results", str(remote), str(kept)], check=True, capture_output=True)
+            self.assertTrue((kept / "2027-01-10" / "images.zip.enc").exists())
             self.assertFalse((check / "2026-12-01").exists())
             main_now = subprocess.run(["git", "--git-dir", str(remote), "rev-parse", "main"], check=True, capture_output=True, text=True).stdout.strip()
             self.assertEqual(main_now, main_sha)

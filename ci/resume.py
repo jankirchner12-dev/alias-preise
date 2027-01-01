@@ -6,6 +6,8 @@ import csv
 import datetime as dt
 import io
 import json
+import os
+import subprocess
 import zipfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -14,7 +16,7 @@ from urllib.request import Request, urlopen
 import crypto_box
 
 SKIP_DAYS = 7
-KEEP_DAYS = 30
+KEEP_DAYS = 60
 
 
 class ResumeError(RuntimeError):
@@ -37,6 +39,36 @@ def shoe_key(row: dict) -> tuple[str, str]:
     term = (row.get("search_term") or "").strip().casefold()
     sku = (row.get("sku") or "").strip() or (row.get("product_name") or "").strip()
     return term, sku
+
+
+def saved_skus(rows: list[dict], term: str) -> set[str]:
+    want = term.strip().casefold()
+    found = set()
+    for row in rows:
+        if (row.get("search_term") or "").strip().casefold() != want:
+            continue
+        sku = (row.get("sku") or "").strip()
+        if sku:
+            found.add(sku)
+    return found
+
+
+def refresh_skus(rows: list[dict], term: str, now: dt.datetime, days: int = SKIP_DAYS) -> list[str]:
+    """Saved shoes older than `days`, oldest timestamp first."""
+    want = term.strip().casefold()
+    oldest: dict[str, dt.datetime] = {}
+    for row in rows:
+        if (row.get("search_term") or "").strip().casefold() != want:
+            continue
+        sku = (row.get("sku") or "").strip()
+        stamp = parse_time(row.get("timestamp") or "")
+        if not sku or stamp is None:
+            continue
+        if now - stamp <= dt.timedelta(days=days):
+            continue
+        if sku not in oldest or stamp < oldest[sku]:
+            oldest[sku] = stamp
+    return [sku for sku, _stamp in sorted(oldest.items(), key=lambda item: item[1])]
 
 
 def recent_skus(rows: list[dict], term: str, now: dt.datetime, days: int = SKIP_DAYS) -> set[str]:
@@ -101,62 +133,97 @@ def http_get(url: str) -> bytes:
 
 
 def newest_data_date(index: dict) -> str | None:
+    """Newest day whose status is ok or partial. Error days are ignored."""
     runs = index.get("runs") or []
-    dates = sorted((r.get("date") or "" for r in runs if r.get("date")), reverse=True)
-    return dates[0] if dates else None
+    good = [
+        r.get("date") or ""
+        for r in runs
+        if r.get("date") and r.get("status") in {"ok", "partial"}
+    ]
+    good.sort(reverse=True)
+    return good[0] if good else None
 
 
-def load_previous(repo: str, key_file: Path, work: Path) -> dict | None:
-    """Return previous rows and images, or None when no result exists yet.
+def results_sha_from_ls_remote(output: str) -> str | None:
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "refs/heads/results":
+            return parts[0]
+    return None
 
-    Network, server and decrypt failures raise ResumeError.
+
+def clone_results(remote: str, dest: Path, auth: list[str] | None = None) -> str | None:
+    """Clone results if the branch exists. Return its commit SHA, or None if it is absent.
+
+    A failed ls-remote or a failed clone of an existing branch raises ResumeError.
     """
-    base = f"https://raw.githubusercontent.com/{repo}/results"
+    auth = auth or []
+    listed = subprocess.run(
+        ["git", *auth, "ls-remote", remote, "refs/heads/results"],
+        capture_output=True,
+        text=True,
+    )
+    if listed.returncode != 0:
+        raise ResumeError("results-Branch konnte nicht geprüft werden.")
+    sha = results_sha_from_ls_remote(listed.stdout or "")
+    if not sha:
+        return None
+    if dest.exists():
+        subprocess.run(["rm", "-rf", str(dest)], check=False)
+    cloned = subprocess.run(
+        ["git", *auth, "clone", "--depth", "1", "--branch", "results", remote, str(dest)],
+        capture_output=True,
+        text=True,
+    )
+    if cloned.returncode != 0:
+        raise ResumeError("results konnte nicht geladen werden.")
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=dest, capture_output=True, text=True)
+    if head.returncode != 0 or head.stdout.strip() != sha:
+        raise ResumeError("results hat sich während des Ladens geändert.")
+    return sha
+
+
+def load_previous_from_dir(clone: Path, key_file: Path, work: Path) -> dict | None:
+    """Load the newest ok/partial day from an already cloned results branch."""
+    index_path = clone / "index.json"
+    if not index_path.exists():
+        return None
     try:
-        raw_index = http_get(f"{base}/index.json")
-    except HTTPError as exc:
-        if exc.code == 404:
-            return None
-        raise ResumeError(f"Ergebnis-Download fehlgeschlagen ({exc.code}).") from exc
-    try:
-        index = json.loads(raw_index.decode("utf-8"))
+        index = json.loads(index_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ResumeError("index.json ist unlesbar.") from exc
     date = newest_data_date(index)
     if not date:
         return None
-
+    day = clone / date
     work.mkdir(parents=True, exist_ok=True)
     plain = {}
-    for name in ("data.json", "sizes.csv", "images.zip"):
-        url = f"{base}/{date}/{name}.enc"
-        try:
-            blob = http_get(url)
-        except HTTPError as exc:
-            if exc.code == 404 and name == "images.zip":
-                continue
-            if exc.code == 404:
-                raise ResumeError(f"{name} fehlt im neuesten Ergebnis.") from exc
-            raise
-        enc = work / f"{name}.enc"
-        enc.write_bytes(blob)
+    for name in ("data.json", "sizes.csv"):
+        enc = day / f"{name}.enc"
+        if not enc.exists():
+            raise ResumeError(f"{name} fehlt im neuesten Ergebnis.")
         dest = work / name
         try:
             crypto_box.decrypt_file(enc, dest, key_file)
         except Exception as exc:
             raise ResumeError("Altes Ergebnis konnte nicht entschlüsselt werden.") from exc
         plain[name] = dest
-
-    rows = []
-    if "sizes.csv" in plain:
-        text = plain["sizes.csv"].read_text(encoding="utf-8")
-        rows = list(csv.DictReader(io.StringIO(text)))
-    elif "data.json" in plain:
-        data = json.loads(plain["data.json"].read_text(encoding="utf-8"))
-        rows = data if isinstance(data, list) else []
+    # images.zip lives on the newest day that still has one.
+    zip_enc = None
+    for folder in sorted((p for p in clone.iterdir() if p.is_dir()), reverse=True):
+        candidate = folder / "images.zip.enc"
+        if candidate.exists():
+            zip_enc = candidate
+            break
     images = work / "images"
     images.mkdir(exist_ok=True)
-    if "images.zip" in plain:
-        with zipfile.ZipFile(plain["images.zip"]) as zf:
+    if zip_enc is not None:
+        dest = work / "images.zip"
+        try:
+            crypto_box.decrypt_file(zip_enc, dest, key_file)
+        except Exception as exc:
+            raise ResumeError("Altes Ergebnis konnte nicht entschlüsselt werden.") from exc
+        with zipfile.ZipFile(dest) as zf:
             zf.extractall(images)
+    rows = list(csv.DictReader(io.StringIO(plain["sizes.csv"].read_text(encoding="utf-8"))))
     return {"date": date, "rows": rows, "images": images}

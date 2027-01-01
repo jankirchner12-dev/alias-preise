@@ -41,7 +41,7 @@ def keep_recent_days(dest: Path, today: str, keep_days: int = KEEP_DAYS) -> None
             continue
         if day < cutoff:
             shutil.rmtree(child)
-        elif child.name != today:
+        elif child.name != today and (dest / today / "images.zip.enc").exists():
             old_zip = child / "images.zip.enc"
             if old_zip.exists():
                 old_zip.unlink()
@@ -72,10 +72,30 @@ def main() -> int:
     assert_results_only(RESULTS_REF)
     with tempfile.TemporaryDirectory() as tmp:
         previous = Path(tmp) / "previous"
-        fetched = git_auth(["clone", "--depth", "1", "--branch", "results", remote, str(previous)], ROOT, check=False)
+        listed = git_auth(["ls-remote", remote, RESULTS_REF], ROOT, check=False)
+        if listed.returncode != 0:
+            print(" results-Branch konnte nicht geprüft werden.")
+            return 1
+        remote_sha = ""
+        for line in (listed.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == RESULTS_REF:
+                remote_sha = parts[0]
+        expected = os.environ.get("ALIAS_RESULTS_SHA", "")
+        if expected and remote_sha and expected != remote_sha:
+            print("results hat sich seit dem Laden geändert. Abbruch ohne Überschreiben.")
+            return 1
         dest = Path(tmp) / "fresh"
         dest.mkdir()
-        if fetched.returncode == 0:
+        if remote_sha:
+            fetched = git_auth(["clone", "--depth", "1", "--branch", "results", remote, str(previous)], ROOT, check=False)
+            if fetched.returncode != 0:
+                print("results konnte nicht geladen werden. Abbruch ohne Überschreiben.")
+                return 1
+            cloned = git(["rev-parse", "HEAD"], previous).stdout.strip()
+            if cloned != remote_sha:
+                print("results hat sich seit dem Laden geändert. Abbruch ohne Überschreiben.")
+                return 1
             for child in previous.iterdir():
                 if child.name == ".git":
                     continue
@@ -120,7 +140,10 @@ def main() -> int:
         git(["commit", "-m", f"Encrypted results {date}"], dest)
         # Safety: the push target is the results ref and nothing else.
         assert_results_only(RESULTS_REF)
-        pushed = git_auth(["push", "--force", remote, f"HEAD:{RESULTS_REF}"], dest, check=False)
+        push_args = ["push", remote, f"HEAD:{RESULTS_REF}"]
+        if remote_sha:
+            push_args = ["push", f"--force-with-lease={RESULTS_REF}:{remote_sha}", remote, f"HEAD:{RESULTS_REF}"]
+        pushed = git_auth(push_args, dest, check=False)
         if pushed.returncode != 0:
             print("Push auf den Branch results ist fehlgeschlagen.")
             return 1

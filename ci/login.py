@@ -49,7 +49,14 @@ SIGN_IN_LINE = "sign in if you already have an alias account"
 
 
 class LoginError(RuntimeError):
-    pass
+    def __init__(self, message: str, public_message: str | None = None):
+        super().__init__(message)
+        self.public_message = public_message or message
+
+
+# Shared across login() and goto_search() for one process/run.
+_maybesource_ok_taps = 0
+MAYBESOURCE_OK_LIMIT = 3
 
 
 class Node:
@@ -213,7 +220,9 @@ def is_home(nodes: list[Node]) -> bool:
 
 
 def is_known_screen(nodes: list[Node]) -> bool:
-    if is_currency_dialog(nodes) or is_home(nodes) or is_search(nodes):
+    if is_currency_dialog(nodes) or is_home(nodes) or is_search(nodes) or is_loading(nodes):
+        return True
+    if is_maybesource_dialog(nodes) or other_error_text(nodes):
         return True
     if is_login_form(nodes) or is_onboarding(nodes) or needs_verification(nodes):
         return True
@@ -226,8 +235,77 @@ def is_known_screen(nodes: list[Node]) -> bool:
     return False
 
 
+def is_loading(nodes: list[Node]) -> bool:
+    """Home page still loading: only the alias header and/or a progress indicator."""
+    if any("ProgressBar" in node.clazz for node in nodes):
+        labels_seen = [node.label for node in nodes if node.label]
+        if not labels_seen or all(label.lower() == "alias" for label in labels_seen):
+            return True
+        # A progress bar while the rest of home is not ready yet.
+        if has_alias_header(nodes) and not is_home_ready(nodes):
+            return True
+    labels_seen = [node.label for node in nodes if node.label]
+    return bool(labels_seen) and all(label.lower() == "alias" for label in labels_seen)
+
+
+def is_home_ready(nodes: list[Node]) -> bool:
+    if edit_fields(nodes) or "sign in" in labels(nodes).lower():
+        return False
+    blob = labels(nodes).lower()
+    return "finish account setup" in blob or "start listing" in blob or (
+        has_alias_header(nodes) and "search" in blob
+    )
+
+
+def visible_labels(nodes: list[Node]) -> list[str]:
+    return [node.label for node in nodes if node.label]
+
+
+def is_maybesource_dialog(nodes: list[Node]) -> bool:
+    seen = {label.lower() for label in visible_labels(nodes)}
+    return "error" in seen and "the maybesource is empty" in seen and "ok" in seen
+
+
+def maybesource_ok_node(nodes: list[Node]) -> Node | None:
+    for node in nodes:
+        if node.label.lower() == "ok":
+            return node
+    return None
+
+
+def other_error_text(nodes: list[Node]) -> str | None:
+    """An Error dialog that is not the known MaybeSource message."""
+    if is_maybesource_dialog(nodes):
+        return None
+    seen = visible_labels(nodes)
+    lowered = {label.lower() for label in seen}
+    if "error" not in lowered or "ok" not in lowered:
+        return None
+    parts = [label for label in seen if label.lower() not in {"error", "ok"}]
+    return " | ".join(parts) if parts else "Error"
+
+
+def dismiss_maybesource(nodes: list[Node]) -> bool:
+    global _maybesource_ok_taps
+    if not is_maybesource_dialog(nodes):
+        return False
+    if _maybesource_ok_taps >= MAYBESOURCE_OK_LIMIT:
+        raise LoginError(
+            "Das Fenster „The MaybeSource is empty“ kam öfter als dreimal.",
+            public_message="Anmeldung fehlgeschlagen. Ein bekanntes Fehlerfenster blieb bestehen.",
+        )
+    button = maybesource_ok_node(nodes)
+    if button is None:
+        return False
+    tap(button)
+    _maybesource_ok_taps += 1
+    return True
+
+
 def is_unknown_dialog(nodes: list[Node]) -> bool:
-    if not nodes or is_known_screen(nodes):
+    if not nodes or is_known_screen(nodes) or is_loading(nodes) or is_maybesource_dialog(nodes):
+        return False
+    if other_error_text(nodes):
         return False
     return True
 
@@ -239,7 +317,7 @@ def login_succeeded(nodes: list[Node]) -> bool:
         return False
     if "sign in" in labels(nodes).lower():
         return False
-    return is_home(nodes) or is_search(nodes)
+    return is_home_ready(nodes) or is_search(nodes)
 
 
 def dismiss_currency(nodes: list[Node]) -> bool:
@@ -473,12 +551,25 @@ def fill_field(node: Node, value: str) -> None:
     time.sleep(0.4)
 
 
-def finish_submit(tmp: Path, shot: Path, timeout: float = 12) -> None:
-    """After Sign In, wait until the login page is gone. Do not submit again."""
+def raise_other_error(nodes: list[Node], shot: Path) -> None:
+    text = other_error_text(nodes)
+    if not text:
+        return
+    screenshot(shot)
+    raise LoginError(
+        f"Fehlerfenster der Alias-App: {text}",
+        public_message="Anmeldung fehlgeschlagen. Die Alias-App hat ein Fehlerfenster gezeigt.",
+    )
+
+
+def finish_submit(tmp: Path, shot: Path, timeout: float = 60) -> None:
+    """After Sign In, wait until the home page is ready. Do not submit again."""
     deadline = time.time() + timeout
+    unknown_since = None
     while time.time() < deadline:
         nodes = dump_nodes(tmp)
         if dismiss_permissions(nodes):
+            unknown_since = None
             continue
         if needs_verification(nodes):
             screenshot(shot)
@@ -486,28 +577,36 @@ def finish_submit(tmp: Path, shot: Path, timeout: float = 12) -> None:
                 "Alias verlangt einen Bestätigungscode oder eine zusätzliche Prüfung. "
                 "Der Lauf wurde abgebrochen."
             )
+        if dismiss_maybesource(nodes):
+            unknown_since = None
+            time.sleep(1.0)
+            continue
+        raise_other_error(nodes, shot)
         if is_currency_dialog(nodes):
             dismiss_currency(nodes)
+            unknown_since = None
             time.sleep(1.2)
             continue
         if login_succeeded(nodes):
             print("Anmeldung erfolgreich.")
             return
-        if is_unknown_dialog(nodes):
-            # A loading frame can look unfamiliar. Only abort if it stays.
+        if is_loading(nodes) or is_login_form(nodes) or is_onboarding(nodes):
+            unknown_since = None
             time.sleep(1.0)
-            nodes = dump_nodes(tmp)
-            if is_currency_dialog(nodes):
-                continue
-            if login_succeeded(nodes):
-                print("Anmeldung erfolgreich.")
-                return
-            if is_unknown_dialog(nodes):
+            continue
+        if is_unknown_dialog(nodes):
+            now = time.time()
+            if unknown_since is None:
+                unknown_since = now
+            elif now - unknown_since >= 15:
                 screenshot(shot)
                 raise LoginError(
                     "Unbekanntes Fenster nach der Anmeldung. "
                     "Es wurde nichts angetippt."
                 )
+            time.sleep(1.0)
+            continue
+        unknown_since = None
         time.sleep(1.0)
     screenshot(shot)
     nodes = dump_nodes(tmp)
@@ -525,7 +624,7 @@ def finish_submit(tmp: Path, shot: Path, timeout: float = 12) -> None:
         raise LoginError(
             "Unbekanntes Fenster nach der Anmeldung. Es wurde nichts angetippt."
         )
-    raise LoginError("Anmeldung hat den Suchbildschirm nicht erreicht. Unerwarteter App-Zustand.")
+    raise LoginError("Anmeldung hat die Startseite nicht erreicht. Unerwarteter App-Zustand.")
 
 
 def email_was_entered(nodes: list[Node], email: str) -> bool | None:
@@ -584,11 +683,13 @@ def login(email: str, password: str, work: Path) -> None:
         if is_onboarding(nodes):
             nodes = open_sign_in(tmp, shot)
             continue
-        if is_unknown_dialog(nodes) and (typed_email or typed_password):
-            screenshot(shot)
-            raise LoginError(
-                "Unbekanntes Fenster nach der Anmeldung. Es wurde nichts angetippt."
-            )
+        if dismiss_maybesource(nodes):
+            time.sleep(1.0)
+            continue
+        raise_other_error(nodes, shot)
+        if is_loading(nodes):
+            time.sleep(1.0)
+            continue
 
         fields = edit_fields(nodes)
         mail = email_field(nodes)

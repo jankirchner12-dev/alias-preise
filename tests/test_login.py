@@ -152,6 +152,73 @@ class PostLoginTests(unittest.TestCase):
         self.assertFalse(login.login_succeeded(nodes))
         self.assertEqual(login.update_later_node(nodes).label, "Update Later")
 
+    def test_maybesource_dialog_taps_ok_at_most_three_times(self):
+        xml = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy>
+  <node text="alias" class="android.widget.TextView" clickable="false" password="false" bounds="[40,80][180,140]" />
+  <node text="Error" class="android.widget.TextView" clickable="false" password="false" bounds="[200,800][400,860]" />
+  <node text="The MaybeSource is empty" class="android.widget.TextView" clickable="false" password="false" bounds="[200,900][800,960]" />
+  <node text="OK" class="android.widget.Button" clickable="true" password="false" bounds="[700,1100][860,1180]" />
+</hierarchy>
+"""
+        nodes = login.nodes_from_xml(xml)
+        self.assertTrue(login.is_maybesource_dialog(nodes))
+        self.assertFalse(login.is_unknown_dialog(nodes))
+        taps = []
+        original = login.tap
+        login._maybesource_ok_taps = 0
+        login.tap = lambda node: taps.append(node.label)
+        try:
+            for _ in range(3):
+                self.assertTrue(login.dismiss_maybesource(nodes))
+            self.assertEqual(taps, ["OK", "OK", "OK"])
+            with self.assertRaises(login.LoginError):
+                login.dismiss_maybesource(nodes)
+            self.assertEqual(len(taps), 3)
+        finally:
+            login.tap = original
+            login._maybesource_ok_taps = 0
+
+    def test_other_error_text_stays_out_of_the_public_message(self):
+        xml = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy>
+  <node text="Error" class="android.widget.TextView" clickable="false" password="false" bounds="[200,800][400,860]" />
+  <node text="Something else failed" class="android.widget.TextView" clickable="false" password="false" bounds="[200,900][800,960]" />
+  <node text="OK" class="android.widget.Button" clickable="true" password="false" bounds="[700,1100][860,1180]" />
+</hierarchy>
+"""
+        nodes = login.nodes_from_xml(xml)
+        self.assertFalse(login.is_maybesource_dialog(nodes))
+        text = login.other_error_text(nodes)
+        self.assertIn("Something else failed", text)
+        err = login.LoginError(
+            f"Fehlerfenster der Alias-App: {text}",
+            public_message="Anmeldung fehlgeschlagen. Die Alias-App hat ein Fehlerfenster gezeigt.",
+        )
+        self.assertIn("Something else failed", str(err))
+        self.assertNotIn("Something else failed", err.public_message)
+        source = (ROOT / "ci" / "run_daily.py").read_text(encoding="utf-8")
+        self.assertIn("public_message", source)
+        self.assertIn("log(public_message or message)", source)
+
+    def test_loading_home_is_not_unknown(self):
+        header_only = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy>
+  <node text="alias" class="android.widget.TextView" clickable="false" password="false" bounds="[40,80][180,140]" />
+</hierarchy>
+"""
+        spinner = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy>
+  <node text="alias" class="android.widget.TextView" clickable="false" password="false" bounds="[40,80][180,140]" />
+  <node text="" class="android.widget.ProgressBar" clickable="false" password="false" bounds="[480,1100][600,1220]" />
+</hierarchy>
+"""
+        for xml in (header_only, spinner):
+            nodes = login.nodes_from_xml(xml)
+            self.assertTrue(login.is_loading(nodes))
+            self.assertFalse(login.is_unknown_dialog(nodes))
+            self.assertFalse(login.login_succeeded(nodes))
+
     def test_unknown_dialog_is_rejected(self):
         nodes = login.nodes_from_xml(UNKNOWN)
         self.assertTrue(login.is_unknown_dialog(nodes))

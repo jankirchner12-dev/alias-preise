@@ -161,8 +161,8 @@ def publish(date: str, enc_dir: Path, status: str, products: int, searches: int)
         raise SystemExit("Verschlüsselte Ergebnisse konnten nicht auf den Branch results geschrieben werden.")
 
 
-def save_failure(key: str | None, message: str) -> None:
-    log(message)
+def save_failure(key: str | None, message: str, public_message: str | None = None) -> None:
+    log(public_message or message)
     if not key:
         log("Kein RESULTS_KEY: Screenshot wird nicht veröffentlicht.")
         return
@@ -221,7 +221,7 @@ def main() -> int:
     try:
         alias_login.login(email, password, WORK)
     except alias_login.LoginError as exc:
-        save_failure(results_key, str(exc))
+        save_failure(results_key, str(exc), getattr(exc, "public_message", str(exc)))
         return 1
 
     searches = parse_suchen(ROOT / "suchen.txt")
@@ -260,7 +260,8 @@ def main() -> int:
             message = f"Suche {index}/{len(searches)} ist fehlgeschlagen."
             if detail:
                 message = f"{message} {detail}"
-            save_failure(results_key, message)
+            public = getattr(exc, "public_message", None) or f"Suche {index}/{len(searches)} ist fehlgeschlagen."
+            save_failure(results_key, message, public)
             return 1
         all_rows.extend(result.get("rows") or [])
         products = len({r.get("sku") for r in all_rows if r.get("sku")})

@@ -63,7 +63,9 @@ def pause(seconds: float) -> None:
 
 
 class ScrapeError(RuntimeError):
-    pass
+    def __init__(self, message: str, public_message: str | None = None):
+        super().__init__(message)
+        self.public_message = public_message or message
 
 
 class Node:
@@ -207,22 +209,53 @@ def goto_search(tmp: Path) -> list[Node]:
     import login as alias_login
 
     ensure_app()
-    for _ in range(8):
+    deadline = time.time() + 60
+    unknown_since = None
+    while time.time() < deadline:
         nodes = dump_nodes(tmp)
         login_nodes = alias_login.dump_nodes(tmp)
+        try:
+            if alias_login.dismiss_maybesource(login_nodes):
+                unknown_since = None
+                pause(1.0)
+                continue
+        except alias_login.LoginError as exc:
+            alias_login.screenshot(tmp.parent / "login_state.png")
+            raise ScrapeError(str(exc), getattr(exc, "public_message", str(exc))) from exc
+        other = alias_login.other_error_text(login_nodes)
+        if other:
+            alias_login.screenshot(tmp.parent / "login_state.png")
+            raise ScrapeError(
+                f"Fehlerfenster der Alias-App: {other}",
+                "Die Alias-App hat ein Fehlerfenster gezeigt.",
+            )
         if alias_login.is_currency_dialog(login_nodes):
             try:
                 alias_login.dismiss_currency(login_nodes)
             except alias_login.LoginError as exc:
                 alias_login.screenshot(tmp.parent / "login_state.png")
                 raise ScrapeError(str(exc)) from exc
+            unknown_since = None
             pause(1.2)
             continue
+        if alias_login.is_loading(login_nodes):
+            unknown_since = None
+            pause(1.0)
+            continue
         if alias_login.is_unknown_dialog(login_nodes):
+            now = time.time()
+            if unknown_since is None:
+                unknown_since = now
+                pause(1.0)
+                continue
+            if now - unknown_since < 15:
+                pause(1.0)
+                continue
             alias_login.screenshot(tmp.parent / "login_state.png")
             raise ScrapeError(
                 "Unbekanntes Fenster in der Alias-App. Es wurde nichts angetippt."
             )
+        unknown_since = None
         if is_login(nodes) and not alias_login.is_home(login_nodes):
             raise ScrapeError(
                 "Alias ist ausgeloggt. Bitte im Emulator selbst einloggen und erneut starten."

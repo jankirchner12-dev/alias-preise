@@ -72,7 +72,9 @@ def main() -> int:
     assert_results_only(RESULTS_REF)
     with tempfile.TemporaryDirectory() as tmp:
         previous = Path(tmp) / "previous"
-        listed = git_auth(["ls-remote", remote, RESULTS_REF], ROOT, check=False)
+        git_cwd = Path(tmp) / "git"
+        git_cwd.mkdir()
+        listed = git_auth(["ls-remote", remote, RESULTS_REF], git_cwd, check=False)
         if listed.returncode != 0:
             print(" results-Branch konnte nicht geprüft werden.")
             return 1
@@ -88,7 +90,7 @@ def main() -> int:
         dest = Path(tmp) / "fresh"
         dest.mkdir()
         if remote_sha:
-            fetched = git_auth(["clone", "--depth", "1", "--branch", "results", remote, str(previous)], ROOT, check=False)
+            fetched = git_auth(["clone", "--depth", "1", "--branch", "results", remote, str(previous)], git_cwd, check=False)
             if fetched.returncode != 0:
                 print("results konnte nicht geladen werden. Abbruch ohne Überschreiben.")
                 return 1

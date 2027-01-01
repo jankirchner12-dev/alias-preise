@@ -223,6 +223,50 @@ class PublishTests(unittest.TestCase):
                 publish_results.assert_results_only("refs/heads/main")
 
 
+class CredentialTests(unittest.TestCase):
+    def test_git_auth_is_sent_once_outside_the_project(self):
+        project = Path(tempfile.mkdtemp())
+        subprocess.run(["git", "init"], cwd=project, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "http.https://github.com/.extraheader", "AUTHORIZATION: basic checkout"],
+            cwd=project,
+            check=True,
+            capture_output=True,
+        )
+        calls = []
+        real_run = subprocess.run
+
+        def wrapped(cmd, *args, **kwargs):
+            calls.append({"cmd": list(cmd), "cwd": kwargs.get("cwd")})
+            return real_run(cmd, *args, **kwargs)
+
+        remote = Path(tempfile.mkdtemp()) / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+        with mock.patch("resume.subprocess.run", side_effect=wrapped):
+            resume.clone_results(str(remote), project / "clone", ["-c", "http.https://github.com/.extraheader=AUTHORIZATION: basic ours"])
+        remote_calls = [c for c in calls if "ls-remote" in c["cmd"] or "clone" in c["cmd"]]
+        self.assertTrue(remote_calls)
+        for call in remote_calls:
+            self.assertIsNotNone(call["cwd"])
+            self.assertNotEqual(Path(call["cwd"]).resolve(), project.resolve())
+            headers = [part for part in call["cmd"] if "extraheader" in str(part)]
+            self.assertEqual(len(headers), 1)
+            effective = subprocess.run(
+                ["git", "config", "--get-all", "http.https://github.com/.extraheader"],
+                cwd=call["cwd"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(effective.stdout.strip(), "")
+
+        workflow = (ROOT / ".github" / "workflows" / "daily.yml").read_text(encoding="utf-8")
+        self.assertIn("persist-credentials: false", workflow)
+        publish = (ROOT / "ci" / "publish_results.py").read_text(encoding="utf-8")
+        self.assertIn('git_cwd = Path(tmp) / "git"', publish)
+        self.assertNotIn('["ls-remote", remote, RESULTS_REF], ROOT', publish)
+        self.assertNotIn('str(previous)], ROOT', publish)
+
+
 class MacFormatTests(unittest.TestCase):
     def test_mac_loader_falls_back_when_day_has_no_images_zip(self):
         source = (ROOT / "mac" / "cloud_results.py").read_text(encoding="utf-8")

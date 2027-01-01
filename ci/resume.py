@@ -8,6 +8,7 @@ import io
 import json
 import os
 import subprocess
+import tempfile
 import zipfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -158,8 +159,12 @@ def clone_results(remote: str, dest: Path, auth: list[str] | None = None) -> str
     A failed ls-remote or a failed clone of an existing branch raises ResumeError.
     """
     auth = auth or []
+    # Run outside the project checkout. actions/checkout may already store an
+    # Authorization header there; a second one makes GitHub answer 400.
+    git_cwd = tempfile.mkdtemp(prefix="alias-git-")
     listed = subprocess.run(
         ["git", *auth, "ls-remote", remote, "refs/heads/results"],
+        cwd=git_cwd,
         capture_output=True,
         text=True,
     )
@@ -172,6 +177,7 @@ def clone_results(remote: str, dest: Path, auth: list[str] | None = None) -> str
         subprocess.run(["rm", "-rf", str(dest)], check=False)
     cloned = subprocess.run(
         ["git", *auth, "clone", "--depth", "1", "--branch", "results", remote, str(dest)],
+        cwd=git_cwd,
         capture_output=True,
         text=True,
     )

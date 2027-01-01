@@ -2,6 +2,7 @@
 """Commit encrypted daily files to the results branch. Plaintext stays off git."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -28,7 +29,10 @@ def main() -> int:
         raise SystemExit("GITHUB_REPOSITORY oder GITHUB_TOKEN fehlt.")
 
     remote = f"https://github.com/{repo}.git"
-    auth = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: bearer {token}"]
+    # GitHub accepts only Basic auth for git over HTTPS.
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    print(f"::add-mask::{basic}", flush=True)
+    auth = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
 
     def git_auth(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
         return subprocess.run(["git", *auth, *args], cwd=cwd, check=check, capture_output=True, text=True)

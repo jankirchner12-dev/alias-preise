@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import alias_scraper as scraper  # noqa: E402
 import crypto_box  # noqa: E402
 import login as alias_login  # noqa: E402
+import resume  # noqa: E402
 from suchen import parse_suchen  # noqa: E402
 
 WORK = ROOT / ".work"
@@ -165,8 +166,8 @@ def write_plain_outputs(rows: list[dict], image_dir: Path) -> None:
     images_zip = PLAIN / "images.zip"
     with zipfile.ZipFile(images_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         if image_dir.exists():
-            for png in sorted(image_dir.glob("*.png")):
-                zf.write(png, arcname=png.name)
+            for image in sorted(list(image_dir.glob("*.jpg")) + list(image_dir.glob("*.png"))):
+                zf.write(image, arcname=image.name)
 
 
 def encrypt_plain(key_file: Path, extra: dict[str, Path] | None = None) -> Path:
@@ -272,9 +273,23 @@ def main() -> int:
     log(f"Suchen: {len(searches)}")
     image_dir = WORK / "images"
     image_dir.mkdir(parents=True, exist_ok=True)
+    key_file = crypto_box.write_key_file(WORK / "secret", results_key)
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    try:
+        previous = resume.load_previous(repo, key_file, WORK / "previous") if repo else None
+    except resume.ResumeError:
+        log("Altes Ergebnis konnte nicht geladen werden. Abbruch ohne Überschreiben.")
+        return 1
+    old_rows = list((previous or {}).get("rows") or [])
+    if previous and previous.get("images") and Path(previous["images"]).exists():
+        for image in Path(previous["images"]).iterdir():
+            if image.is_file():
+                shutil.copy2(image, image_dir / image.name)
+    log(f"Vorherige Schuhe: {len({(r.get('search_term'), r.get('sku')) for r in old_rows})}")
     all_rows: list[dict] = []
     products = 0
     partial = False
+    search_stats = []
 
     def progress(event: dict) -> None:
         # Counts only. No product names, SKUs, or prices.
@@ -299,6 +314,9 @@ def main() -> int:
         timer.daemon = True
         timer.start()
         try:
+            skip = set()
+            if scraper.is_all(count):
+                skip = resume.recent_skus(old_rows + all_rows, term, dt.datetime.now().astimezone())
             result = scraper.scrape(
                 term,
                 count,
@@ -306,6 +324,7 @@ def main() -> int:
                 progress=progress,
                 image_dir=image_dir,
                 cancel=cancel,
+                skip_skus=skip,
             )
         except Exception as exc:
             partial = True
@@ -332,9 +351,27 @@ def main() -> int:
             alias_login.screenshot(SHOT)
             log(f"Suche {index}/{len(searches)} ohne Treffer, weiter mit der nächsten.")
             continue
+        search_stats.append({
+            "search": index,
+            "seen": result.get("seen", 0),
+            "recent": result.get("skipped_recent", 0),
+            "reached_end": bool(result.get("reached_end")),
+        })
+        log(
+            f"Suche {index}/{len(searches)}: gesehen {result.get('seen', 0)}, "
+            f"aktuell {result.get('skipped_recent', 0)}, ende {1 if result.get('reached_end') else 0}"
+        )
+        if result.get("reached_end") is False and scraper.is_all(count):
+            partial = True
         log(f"Suche {index}/{len(searches)} fertig: {result.get('products', 0)} Schuhe")
 
-    products = len({r.get("sku") for r in all_rows if r.get("sku")})
+    merged = resume.merge_rows(
+        old_rows,
+        all_rows,
+        [term for term, _count in searches],
+        dt.datetime.now().astimezone(),
+    )
+    products = len({resume.shoe_key(r) for r in merged if r.get("sku") or r.get("product_name")})
     status = run_status(products, partial)
     if status == "error":
         alias_login.screenshot(SHOT)
@@ -342,15 +379,15 @@ def main() -> int:
         save_failure(results_key, reason, "Kein Schuh gelesen.")
         return 1
 
-    write_plain_outputs(all_rows, image_dir)
+    write_plain_outputs(merged, image_dir)
     status_payload = {
         "status": status,
         "products": products,
         "searches": len(searches),
         "date": berlin_today(),
+        "search_stats": search_stats,
     }
     (PLAIN / "status.json").write_text(json.dumps(status_payload), encoding="utf-8")
-    key_file = crypto_box.write_key_file(WORK / "secret", results_key)
     enc_dir = encrypt_plain(key_file, {"status.json.enc": PLAIN / "status.json"})
     publish(berlin_today(), enc_dir, status_payload["status"], products, len(searches))
     log(f"Fertig: {products} Schuhe, {len(searches)} Suchen")

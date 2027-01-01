@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Commit encrypted daily files to the results branch. Plaintext stays off git."""
+"""Replace the results branch with one orphan commit. Never touches main."""
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import json
 import os
 import shutil
@@ -11,6 +12,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+RESULTS_REF = "refs/heads/results"
+KEEP_DAYS = 30
 
 
 def git(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
@@ -22,6 +25,28 @@ def should_keep_existing(existing_status: str, new_status: str) -> bool:
     return new_status == "error" and existing_status in {"ok", "partial"}
 
 
+def assert_results_only(ref: str) -> None:
+    if ref != RESULTS_REF:
+        raise SystemExit("Abbruch: es darf nur refs/heads/results geschrieben werden.")
+
+
+def keep_recent_days(dest: Path, today: str, keep_days: int = KEEP_DAYS) -> None:
+    cutoff = dt.date.fromisoformat(today) - dt.timedelta(days=keep_days)
+    for child in list(dest.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        try:
+            day = dt.date.fromisoformat(child.name)
+        except ValueError:
+            continue
+        if day < cutoff:
+            shutil.rmtree(child)
+        elif child.name != today:
+            old_zip = child / "images.zip.enc"
+            if old_zip.exists():
+                old_zip.unlink()
+
+
 def main() -> int:
     date = os.environ["ALIAS_RESULT_DATE"]
     status = os.environ["ALIAS_RESULT_STATUS"]
@@ -30,26 +55,35 @@ def main() -> int:
     enc_dir = Path(os.environ["ALIAS_ENC_DIR"])
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     token = os.environ.get("GITHUB_TOKEN", "")
-    if not repo or not token:
+    remote_override = os.environ.get("ALIAS_RESULTS_REMOTE", "")
+    if not remote_override and (not repo or not token):
         raise SystemExit("GITHUB_REPOSITORY oder GITHUB_TOKEN fehlt.")
 
-    remote = f"https://github.com/{repo}.git"
-    # GitHub accepts only Basic auth for git over HTTPS.
-    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    print(f"::add-mask::{basic}", flush=True)
-    auth = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
+    remote = remote_override or f"https://github.com/{repo}.git"
+    auth: list[str] = []
+    if token and not remote_override:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        print(f"::add-mask::{basic}", flush=True)
+        auth = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
 
     def git_auth(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
         return subprocess.run(["git", *auth, *args], cwd=cwd, check=check, capture_output=True, text=True)
 
+    assert_results_only(RESULTS_REF)
     with tempfile.TemporaryDirectory() as tmp:
-        dest = Path(tmp) / "results"
-        fetched = git_auth(["clone", "--depth", "1", "--branch", "results", remote, str(dest)], ROOT, check=False)
-        if fetched.returncode != 0:
-            dest.mkdir(parents=True)
-            git(["init"], dest)
-            git(["checkout", "-b", "results"], dest)
-            git(["remote", "add", "origin", remote], dest)
+        previous = Path(tmp) / "previous"
+        fetched = git_auth(["clone", "--depth", "1", "--branch", "results", remote, str(previous)], ROOT, check=False)
+        dest = Path(tmp) / "fresh"
+        dest.mkdir()
+        if fetched.returncode == 0:
+            for child in previous.iterdir():
+                if child.name == ".git":
+                    continue
+                target = dest / child.name
+                if child.is_dir():
+                    shutil.copytree(child, target)
+                else:
+                    shutil.copy2(child, target)
 
         index_path = dest / "index.json"
         index = {"runs": []}
@@ -70,22 +104,24 @@ def main() -> int:
         for src in sorted(enc_dir.glob("*.enc")):
             shutil.copy2(src, day / src.name)
 
+        keep_recent_days(dest, date)
         runs = [r for r in index.get("runs", []) if r.get("date") != date]
         runs.append({"date": date, "status": status, "products": products, "searches": searches})
+        cutoff = (dt.date.fromisoformat(date) - dt.timedelta(days=KEEP_DAYS)).isoformat()
+        runs = [r for r in runs if (r.get("date") or "") >= cutoff]
         runs.sort(key=lambda r: r.get("date", ""), reverse=True)
         index_path.write_text(json.dumps({"runs": runs}, indent=2) + "\n", encoding="utf-8")
 
+        git(["init"], dest)
+        git(["checkout", "-b", "results"], dest)
         git(["config", "user.name", "github-actions[bot]"], dest)
         git(["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], dest)
-        git(["add", "index.json", date], dest)
-        staged = git(["diff", "--cached", "--quiet"], dest, check=False)
-        if staged.returncode == 0:
-            print("Keine neuen Ergebnisdateien.")
-            return 0
+        git(["add", "-A"], dest)
         git(["commit", "-m", f"Encrypted results {date}"], dest)
-        pushed = git_auth(["push", "origin", "HEAD:results"], dest, check=False)
+        # Safety: the push target is the results ref and nothing else.
+        assert_results_only(RESULTS_REF)
+        pushed = git_auth(["push", "--force", remote, f"HEAD:{RESULTS_REF}"], dest, check=False)
         if pushed.returncode != 0:
-            # Do not print the remote URL; it contains the token.
             print("Push auf den Branch results ist fehlgeschlagen.")
             return 1
     print(f"Verschlüsselte Ergebnisse für {date} veröffentlicht.")

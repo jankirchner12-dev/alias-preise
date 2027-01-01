@@ -37,8 +37,8 @@ LAST_SOLD_RE = re.compile(
 )
 
 Progress = Optional[Callable[[dict], None]]
-ALL_LIMIT = 500
-ALL_SCROLL_LIMIT = 1000
+ALL_LIMIT = 0  # "alle" has no shoe cap. Time is limited by the run deadline.
+ALL_SCROLL_LIMIT = 20000
 _active_cancel = None
 
 
@@ -481,12 +481,10 @@ def iter_all_result_cards(tmp: Path, ctx: Optional[dict] = None):
             seen.add(c["sku"])
             added += 1
             yield c
-            if len(seen) >= ALL_LIMIT:
-                if ctx is not None:
-                    ctx["limit_reached"] = True
-                return
         stagnant = stagnant + 1 if added == 0 else 0
         if stagnant >= 3:
+            if ctx is not None:
+                ctx["reached_end"] = True
             return
         if attempt >= ALL_SCROLL_LIMIT:
             if ctx is not None:
@@ -799,6 +797,12 @@ def save_image(dest: Path, nodes: Optional[list[Node]] = None) -> str:
         box = product_image_bounds(nodes or [])
         cropped = dest.with_name(dest.stem + "_shoe.png")
         cropped.write_bytes(crop_png(data, box))
+        if os.environ.get("ALIAS_CI") == "1":
+            import thumb
+            jpg = cropped.with_suffix(".jpg")
+            thumb.write_thumb(cropped, jpg)
+            cropped.unlink(missing_ok=True)
+            return str(jpg)
         return str(cropped)
     except Exception as exc:
         if os.environ.get("ALIAS_CI") != "1":
@@ -835,6 +839,7 @@ def scrape(
     progress: Progress = None,
     image_dir: Optional[Path] = None,
     cancel=None,
+    skip_skus=None,
 ) -> dict:
     global _active_cancel
     ctx = {
@@ -843,11 +848,14 @@ def scrape(
         "stamp": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "cancelled": False,
         "limit_reached": False,
+        "seen": 0,
+        "skipped_recent": 0,
+        "reached_end": False,
     }
     previous = _active_cancel
     _active_cancel = cancel
     try:
-        _scrape(term, max_items, out_dir, progress, image_dir, ctx)
+        _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus or set())
     except ScrapeCancelled:
         ctx["cancelled"] = True
     except Exception as exc:
@@ -873,10 +881,24 @@ def _result(term, max_items, ctx) -> dict:
         "started": ctx["stamp"],
         "cancelled": ctx["cancelled"],
         "limit_reached": ctx["limit_reached"],
+        "seen": ctx.get("seen", 0),
+        "skipped_recent": ctx.get("skipped_recent", 0),
+        "reached_end": ctx.get("reached_end", False),
     }
 
 
-def _scrape(term, max_items, out_dir, progress, image_dir, ctx) -> None:
+def wait_for_product(tmp: Path, timeout: float = 4.0) -> list[Node]:
+    deadline = time.time() + timeout
+    nodes = dump_nodes(tmp)
+    while time.time() < deadline:
+        if is_product(nodes):
+            return nodes
+        pause(0.3)
+        nodes = dump_nodes(tmp)
+    return nodes
+
+
+def _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus) -> None:
     out_dir = Path(out_dir or (ROOT / "output"))
     out_dir.mkdir(parents=True, exist_ok=True)
     image_dir = Path(image_dir or (out_dir / "images"))
@@ -910,7 +932,11 @@ def _scrape(term, max_items, out_dir, progress, image_dir, ctx) -> None:
     idx = 0
     for idx, card in enumerate(iterator, 1):
         check_cancel()
+        ctx["seen"] = idx
         order[card["sku"]] = idx
+        if all_mode and card["sku"] in skip_skus:
+            ctx["skipped_recent"] = ctx.get("skipped_recent", 0) + 1
+            continue
         total = None if all_mode else len(cards)
         emit(
             phase="product",
@@ -931,7 +957,7 @@ def _scrape(term, max_items, out_dir, progress, image_dir, ctx) -> None:
             match = next((c for c in visible if c["sku"] == card["sku"] and c["y"] < 2000), None)
             if match:
                 tap(match["tap_x"], match["tap_y"])
-                pause(2.2)
+                wait_for_product(tmp)
                 opened = True
                 break
             swipe(540, 900, 540, 1650, 400)
@@ -979,12 +1005,8 @@ def _scrape(term, max_items, out_dir, progress, image_dir, ctx) -> None:
         img_path = image_dir / img_name
         saved_image = save_image(img_path, nodes)
 
-        # INFO details
-        info_tab = find_text(nodes, "INFO")
-        if info_tab:
-            tap(info_tab.cx, info_tab.cy)
-            pause(0.8)
-        info = read_info(tmp)
+        # INFO is skipped. Name, SKU, sizes and bids are enough.
+        info = {"sku": "", "release_date": "", "colorway": "", "brand": "", "retail_price": "", "nickname": ""}
         name = card.get("name") or ""
         if (not name) or name.startswith("$") or name.startswith("€") or "%" in name:
             name = card.get("name") or ""
@@ -1026,6 +1048,8 @@ def _scrape(term, max_items, out_dir, progress, image_dir, ctx) -> None:
     if all_mode:
         if idx == 0:
             raise ScrapeError(f"Keine Treffer für „{term}“ gefunden.")
+        if not ctx.get("reached_end") and not ctx.get("limit_reached"):
+            ctx["reached_end"] = True
         emit(phase="end", message=f"{idx}/{idx} Produkte", current=idx, total=idx)
 
 
@@ -1048,7 +1072,8 @@ def aggregate_shoes(rows: list[dict]) -> list[dict]:
     groups: dict[str, dict] = {}
     best: dict[str, Optional[float]] = {}
     for r in rows:
-        key = (r.get("sku") or "").strip() or (r.get("product_name") or "").strip()
+        sku = (r.get("sku") or "").strip() or (r.get("product_name") or "").strip()
+        key = ((r.get("search_term") or "").strip().casefold(), sku)
         bid = r.get("hoechstgebot") or r.get("sell_now") or ""
         value = price_number(bid)
         if key not in groups:

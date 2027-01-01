@@ -45,13 +45,7 @@ VERIFY_MARKERS = (
     "sms code",
 )
 
-PERMISSION_LABELS = (
-    "allow",
-    "while using the app",
-    "only this time",
-    "don't allow",
-    "dont allow",
-)
+SIGN_IN_LINE = "sign in if you already have an alias account"
 
 
 class LoginError(RuntimeError):
@@ -59,12 +53,13 @@ class LoginError(RuntimeError):
 
 
 class Node:
-    def __init__(self, text, desc, clazz, clickable, password, bounds):
+    def __init__(self, text, desc, clazz, clickable, password, bounds, resource_id=""):
         self.text = (text or "").replace("\n", " ").strip()
         self.desc = (desc or "").strip()
         self.clazz = clazz or ""
         self.clickable = clickable
         self.password = password
+        self.resource_id = resource_id or ""
         self.x1, self.y1, self.x2, self.y2 = bounds
 
     @property
@@ -91,13 +86,8 @@ def shell(cmd: str, timeout: int = 40) -> str:
     return adb("shell", cmd, timeout=timeout)
 
 
-def dump_nodes(tmp: Path) -> list[Node]:
-    tmp.parent.mkdir(parents=True, exist_ok=True)
-    shell("uiautomator dump /data/local/tmp/alias_ui.xml")
-    adb("pull", "/data/local/tmp/alias_ui.xml", str(tmp))
-    if not tmp.exists():
-        return []
-    root = ET.parse(tmp).getroot()
+def nodes_from_xml(xml_text: str) -> list[Node]:
+    root = ET.fromstring(xml_text)
     nodes = []
     for el in root.iter("node"):
         match = BOUNDS_RE.match(el.attrib.get("bounds", ""))
@@ -112,9 +102,19 @@ def dump_nodes(tmp: Path) -> list[Node]:
                 el.attrib.get("clickable", "false") == "true",
                 el.attrib.get("password", "false") == "true",
                 bounds,
+                el.attrib.get("resource-id", ""),
             )
         )
     return nodes
+
+
+def dump_nodes(tmp: Path) -> list[Node]:
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    shell("uiautomator dump /data/local/tmp/alias_ui.xml")
+    adb("pull", "/data/local/tmp/alias_ui.xml", str(tmp))
+    if not tmp.exists():
+        return []
+    return nodes_from_xml(tmp.read_text(encoding="utf-8", errors="replace"))
 
 
 def labels(nodes: list[Node]) -> str:
@@ -128,11 +128,15 @@ def screenshot(path: Path) -> None:
         path.write_bytes(data)
 
 
+def tap_xy(x: int, y: int) -> None:
+    shell(f"input tap {int(x)} {int(y)}")
+
+
 def tap(node: Node) -> None:
     lab = node.label.lower()
     if any(word in lab for word in FORBIDDEN):
         raise LoginError("Abbruch: eine Schaltfläche zum Einstellen oder für die Registrierung wurde erkannt.")
-    shell(f"input tap {node.cx} {node.cy}")
+    tap_xy(node.cx, node.cy)
 
 
 def find_label(nodes: list[Node], *needles: str, exact: bool = False) -> Node | None:
@@ -149,7 +153,15 @@ def find_label(nodes: list[Node], *needles: str, exact: bool = False) -> Node | 
     return None
 
 
+def edit_fields(nodes: list[Node]) -> list[Node]:
+    fields = [n for n in nodes if "EditText" in n.clazz]
+    fields.sort(key=lambda n: (n.y1, n.x1))
+    return fields
+
+
 def is_onboarding(nodes: list[Node]) -> bool:
+    if edit_fields(nodes):
+        return False
     blob = labels(nodes).lower()
     return "sign up" in blob and "sign in" in blob
 
@@ -159,6 +171,12 @@ def is_search(nodes: list[Node]) -> bool:
     if "what do you want to sell?" in blob:
         return True
     return any("EditText" in n.clazz for n in nodes) and "search" in blob and not is_onboarding(nodes)
+
+
+def is_login_form(nodes: list[Node]) -> bool:
+    if is_onboarding(nodes) or is_search(nodes):
+        return False
+    return bool(edit_fields(nodes))
 
 
 def needs_verification(nodes: list[Node]) -> bool:
@@ -173,15 +191,45 @@ def dismiss_permissions(nodes: list[Node]) -> bool:
     for label in ("while using the app", "allow", "only this time"):
         node = find_label(nodes, label, exact=True)
         if node:
-            # Permission labels are exact system buttons, not listing actions.
             shell(f"input tap {node.cx} {node.cy}")
             time.sleep(1.0)
             return True
     return False
 
 
+def sign_in_points(nodes: list[Node]) -> list[tuple[int, int]]:
+    """Tap points for the onboarding Sign In control.
+
+    Only the left "Sign In" part of the line is clickable. The center of the
+    full sentence misses that control and leaves the onboarding screen open.
+    """
+    points: list[tuple[int, int]] = []
+
+    def add(x: int, y: int) -> None:
+        point = (int(x), int(y))
+        if point not in points:
+            points.append(point)
+
+    for node in nodes:
+        if node.label.lower() == "sign in":
+            add(node.cx, node.cy)
+            add(node.x1 + 12, node.cy)
+
+    line = None
+    for node in nodes:
+        if SIGN_IN_LINE in node.label.lower() or node.label.lower().startswith("sign in if you already"):
+            line = node
+            break
+    if line is not None:
+        # "Sign In" sits at the left edge of the sentence.
+        add(line.x1 + 16, line.cy)
+        add(line.x1 + 36, line.cy)
+        add(line.x1 + 64, line.cy)
+        add(line.x1 + 8, line.cy)
+    return points
+
+
 def type_text(value: str) -> None:
-    # Pass the value as one argv element to the device shell via adb, quoted.
     escaped = (
         value.replace("\\", "\\\\")
         .replace("%", "\\%")
@@ -208,17 +256,42 @@ def type_text(value: str) -> None:
 
 
 def clear_field(node: Node) -> None:
-    shell(f"input tap {node.cx} {node.cy}")
+    tap_xy(node.cx, node.cy)
     time.sleep(0.3)
     shell("input keyevent 123")
     for _ in range(48):
         shell("input keyevent 67")
 
 
-def edit_fields(nodes: list[Node]) -> list[Node]:
-    fields = [n for n in nodes if "EditText" in n.clazz]
-    fields.sort(key=lambda n: n.y1)
-    return fields
+def field_hint(node: Node) -> str:
+    return " ".join(part for part in (node.text, node.desc, node.resource_id) if part).lower()
+
+
+def is_password_field(node: Node) -> bool:
+    if node.password:
+        return True
+    hint = field_hint(node)
+    return "password" in hint or "passwort" in hint
+
+
+def email_field(nodes: list[Node]) -> Node | None:
+    fields = [n for n in edit_fields(nodes) if not is_password_field(n)]
+    for node in fields:
+        hint = field_hint(node)
+        if "mail" in hint or "email" in hint:
+            return node
+    return fields[0] if fields else None
+
+
+def password_field(nodes: list[Node]) -> Node | None:
+    fields = [n for n in edit_fields(nodes) if is_password_field(n)]
+    if fields:
+        return fields[0]
+    plain = edit_fields(nodes)
+    # Two-step form: after the email step only the password field remains.
+    if len(plain) == 1 and email_field(nodes) is None:
+        return plain[0]
+    return None
 
 
 def submit(nodes: list[Node]) -> bool:
@@ -227,8 +300,6 @@ def submit(nodes: list[Node]) -> bool:
         if node and "sign up" not in node.label.lower():
             tap(node)
             return True
-    # Some screens use a button whose text is a child; fall back to a contains match
-    # that still excludes Sign Up.
     node = find_label(nodes, "sign in", "log in", "continue", "next")
     if node and "sign up" not in node.label.lower() and "already have" not in node.label.lower():
         tap(node)
@@ -243,11 +314,9 @@ def launch_app() -> None:
 
 def wait_for_login_screen(tmp: Path, shot: Path, timeout: float = 120) -> list[Node]:
     deadline = time.time() + timeout
-    last = []
     while time.time() < deadline:
         launch_app()
         nodes = dump_nodes(tmp)
-        last = nodes
         if dismiss_permissions(nodes):
             continue
         if is_onboarding(nodes) or is_search(nodes) or edit_fields(nodes):
@@ -256,6 +325,57 @@ def wait_for_login_screen(tmp: Path, shot: Path, timeout: float = 120) -> list[N
         time.sleep(2)
     screenshot(shot)
     raise LoginError("Login-Bildschirm der Alias-App wurde nicht erreicht.")
+
+
+def open_sign_in(tmp: Path, shot: Path) -> list[Node]:
+    nodes = dump_nodes(tmp)
+    if is_login_form(nodes) or (is_search(nodes) and not is_onboarding(nodes)):
+        return nodes
+    points = sign_in_points(nodes)
+    if not points:
+        screenshot(shot)
+        raise LoginError("Schaltfläche zum Anmelden wurde auf dem Startbildschirm nicht gefunden.")
+    for x, y in points:
+        # Stay on the left "Sign In" target. Never tap the Sign Up button above it.
+        tap_xy(x, y)
+        time.sleep(1.8)
+        nodes = dump_nodes(tmp)
+        if dismiss_permissions(nodes):
+            nodes = dump_nodes(tmp)
+        if is_login_form(nodes):
+            print("Anmeldeseite geöffnet.")
+            return nodes
+        if is_search(nodes) and not is_onboarding(nodes):
+            return nodes
+    screenshot(shot)
+    raise LoginError("Die Anmeldeseite hat sich nach dem Tippen auf Sign In nicht geöffnet.")
+
+
+def require_login_form(tmp: Path, shot: Path) -> list[Node]:
+    nodes = dump_nodes(tmp)
+    if is_login_form(nodes):
+        return nodes
+    screenshot(shot)
+    if is_onboarding(nodes):
+        raise LoginError("Die Anmeldeseite wurde verlassen. Der Startbildschirm ist wieder sichtbar.")
+    raise LoginError("Nach der Eingabe ist die Anmeldeseite nicht mehr sichtbar.")
+
+
+def fill_field(node: Node, value: str) -> None:
+    clear_field(node)
+    type_text(value)
+    time.sleep(0.4)
+
+
+def email_was_entered(nodes: list[Node], email: str) -> bool | None:
+    """True/False when the field text is visible. None when the dump hides it."""
+    field = email_field(nodes)
+    if field is None:
+        return False
+    visible = field.text.strip()
+    if not visible or visible.lower() in {"email", "e-mail", "mail"}:
+        return None
+    return visible == email or email in visible
 
 
 def login(email: str, password: str, work: Path) -> None:
@@ -267,19 +387,14 @@ def login(email: str, password: str, work: Path) -> None:
         return
 
     if is_onboarding(nodes):
-        sign_in = find_label(nodes, "sign in if you already have an alias account")
-        if sign_in is None:
-            sign_in = find_label(nodes, "sign in")
-        if sign_in is None or "sign up" == sign_in.label.lower():
-            screenshot(shot)
-            raise LoginError("Schaltfläche zum Anmelden wurde auf dem Startbildschirm nicht gefunden.")
-        # The visible label is not itself marked clickable; tapping its center opens Sign In.
-        shell(f"input tap {sign_in.cx} {sign_in.cy}")
-        time.sleep(2.0)
+        nodes = open_sign_in(tmp, shot)
+        if is_search(nodes) and not is_onboarding(nodes):
+            print("Alias ist bereits angemeldet.")
+            return
 
+    deadline = time.time() + 90
     typed_email = False
     typed_password = False
-    deadline = time.time() + 90
     while time.time() < deadline:
         nodes = dump_nodes(tmp)
         if dismiss_permissions(nodes):
@@ -290,52 +405,69 @@ def login(email: str, password: str, work: Path) -> None:
                 "Alias verlangt einen Bestätigungscode oder eine zusätzliche Prüfung. "
                 "Der Lauf wurde abgebrochen."
             )
-        if is_search(nodes) and not edit_fields(nodes):
+        if is_search(nodes) and not is_onboarding(nodes):
             print("Anmeldung erfolgreich.")
             return
-        if is_search(nodes) and "what do you want to sell?" in labels(nodes).lower():
-            print("Anmeldung erfolgreich.")
-            return
+        if is_onboarding(nodes):
+            nodes = open_sign_in(tmp, shot)
+            continue
 
         fields = edit_fields(nodes)
-        password_fields = [n for n in fields if n.password]
-        if fields and not typed_email and not password_fields:
-            clear_field(fields[0])
-            type_text(email)
+        mail = email_field(nodes)
+        secret = password_field(nodes)
+        # Second step of a two-page form: one remaining field, email already entered.
+        if typed_email and not typed_password and secret is None and len(fields) == 1:
+            secret = fields[0]
+            mail = None
+        same_page = mail is not None and secret is not None and mail is not secret
+
+        if same_page and not typed_email:
+            print("E-Mail- und Passwortfeld stehen auf derselben Seite.")
+            fill_field(mail, email)
+            nodes = require_login_form(tmp, shot)
+            entered = email_was_entered(nodes, email)
+            if entered is False:
+                screenshot(shot)
+                raise LoginError("Die E-Mail wurde nicht in das Anmeldefeld übernommen.")
             typed_email = True
-            time.sleep(0.4)
-            shell("input keyevent 111")
-            time.sleep(0.4)
-            nodes = dump_nodes(tmp)
+            secret = password_field(nodes)
+            if secret is None:
+                screenshot(shot)
+                raise LoginError("Passwortfeld wurde nach der E-Mail-Eingabe nicht gefunden.")
+            fill_field(secret, password)
+            nodes = require_login_form(tmp, shot)
+            typed_password = True
+            if not submit(nodes):
+                # ENTER only submits the still-visible login form. ESCAPE is not used:
+                # it can close the page, and that could not be ruled out here.
+                shell("input keyevent 66")
+            time.sleep(2.5)
+            continue
+
+        if mail is not None and secret is None and not typed_email:
+            print("Zuerst nur das E-Mail-Feld sichtbar.")
+            fill_field(mail, email)
+            nodes = require_login_form(tmp, shot)
+            entered = email_was_entered(nodes, email)
+            if entered is False:
+                screenshot(shot)
+                raise LoginError("Die E-Mail wurde nicht in das Anmeldefeld übernommen.")
+            typed_email = True
             if not submit(nodes):
                 shell("input keyevent 66")
-            time.sleep(1.6)
+            time.sleep(1.8)
             continue
-        if password_fields and not typed_password:
-            clear_field(password_fields[0])
-            type_text(password)
+
+        if secret is not None and not typed_password and (typed_email or mail is None):
+            print("Passwortfeld sichtbar.")
+            fill_field(secret, password)
+            nodes = require_login_form(tmp, shot)
             typed_password = True
-            time.sleep(0.4)
-            shell("input keyevent 111")
-            time.sleep(0.4)
-            nodes = dump_nodes(tmp)
             if not submit(nodes):
                 shell("input keyevent 66")
             time.sleep(2.5)
             continue
-        if fields and typed_email and not typed_password and len(fields) >= 2:
-            # Email and password on the same screen.
-            clear_field(fields[0])
-            type_text(email)
-            clear_field(fields[1])
-            type_text(password)
-            typed_password = True
-            shell("input keyevent 111")
-            time.sleep(0.4)
-            nodes = dump_nodes(tmp)
-            submit(nodes)
-            time.sleep(2.5)
-            continue
+
         if typed_email and typed_password:
             blob = labels(nodes).lower()
             if any(word in blob for word in ("incorrect", "invalid", "wrong password", "try again", "couldn't", "unable")):
@@ -346,11 +478,14 @@ def login(email: str, password: str, work: Path) -> None:
         time.sleep(1.2)
 
     screenshot(shot)
-    if needs_verification(dump_nodes(tmp)):
+    nodes = dump_nodes(tmp)
+    if needs_verification(nodes):
         raise LoginError(
             "Alias verlangt einen Bestätigungscode oder eine zusätzliche Prüfung. "
             "Der Lauf wurde abgebrochen."
         )
+    if is_onboarding(nodes):
+        raise LoginError("Anmeldung hat den Suchbildschirm nicht erreicht. Der Startbildschirm ist noch sichtbar.")
     raise LoginError("Anmeldung hat den Suchbildschirm nicht erreicht. Unerwarteter App-Zustand.")
 
 

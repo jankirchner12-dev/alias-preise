@@ -33,6 +33,17 @@ EMAIL_ONLY = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 </hierarchy>
 """
 
+SIGN_IN_PAGE = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy>
+  <node text="Sign In" class="android.widget.TextView" clickable="false" password="false" bounds="[120,140][360,210]" />
+  <node text="Welcome back" class="android.widget.TextView" clickable="false" password="false" bounds="[80,260][500,320]" />
+  <node text="alias or Email" content-desc="Email" class="android.widget.EditText" clickable="true" password="false" bounds="[80,400][1000,500]" />
+  <node text="" content-desc="Password" class="android.widget.EditText" clickable="true" password="true" bounds="[80,560][1000,660]" />
+  <node text="FORGOT PASSWORD?" class="android.widget.TextView" clickable="true" password="false" bounds="[80,700][480,760]" />
+  <node text="Sign In" class="android.widget.Button" clickable="true" password="false" bounds="[80,2100][1000,2240]" />
+</hierarchy>
+"""
+
 
 class SignInTapTests(unittest.TestCase):
     def test_taps_left_sign_in_not_the_middle_of_the_sentence(self):
@@ -71,6 +82,15 @@ class FieldLayoutTests(unittest.TestCase):
         nodes = login.nodes_from_xml(EMAIL_ONLY)
         self.assertIsNotNone(login.email_field(nodes))
         self.assertIsNone(login.password_field(nodes))
+
+    def test_sign_in_button_is_the_lower_match_below_password(self):
+        nodes = login.nodes_from_xml(SIGN_IN_PAGE)
+        chosen = login.choose_sign_in_button(nodes)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.clazz, "android.widget.Button")
+        self.assertGreater(chosen.y1, 2000)
+        heading = next(n for n in nodes if n.label == "Sign In" and n.y1 < 300)
+        self.assertNotEqual((chosen.cx, chosen.cy), (heading.cx, heading.cy))
 
     def test_escape_is_not_used(self):
         source = (ROOT / "ci" / "login.py").read_text(encoding="utf-8")

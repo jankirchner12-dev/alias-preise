@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Alias Preise</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #111; color: #f2f2f2; font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    main { max-width: 1180px; margin: 0 auto; padding: 28px 22px 60px; }
+    h1 { margin: 0 0 6px; font-size: 28px; }
+    h2 { margin: 0 0 12px; font-size: 18px; }
+    .muted { color: #9a9a9a; }
+    section { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 14px; padding: 16px; margin-top: 16px; }
+    label { display: block; color: #bdbdbd; font-size: 13px; margin-bottom: 6px; }
+    input, select { background: #111; color: #fff; border: 1px solid #333; border-radius: 8px; padding: 8px 10px; }
+    button { border: 0; border-radius: 8px; padding: 8px 12px; cursor: pointer; color: white; background: #6d4aff; }
+    button.secondary { background: #2c2c2c; }
+    button.danger { background: #6d2b2b; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #2a2a2a; vertical-align: middle; }
+    th { color: #cfcfcf; font-weight: 600; cursor: pointer; }
+    img.shoe { width: 84px; height: 56px; object-fit: contain; background: #0d0d0d; border-radius: 6px; cursor: pointer; }
+    .status { margin-top: 12px; color: #d0d0d0; }
+    .error { color: #ff8d8d; }
+    .preset { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+    dialog { border: 0; background: #111; padding: 12px; }
+    dialog img { max-width: 80vw; max-height: 80vh; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Alias Preise</h1>
+  <p class="muted">Sucht in der Alias-App im Emulator und liest die Preise vom SELL-Tab. Es wird nichts eingestellt oder verkauft.</p>
+
+  <section>
+    <div class="row">
+      <div>
+        <label for="term">Suchbegriff</label>
+        <input id="term" value="dunk">
+      </div>
+      <div>
+        <label for="count">Anzahl Ergebnisse</label>
+        <input id="count" type="number" min="1" value="3" style="width: 90px">
+      </div>
+      <label style="display:flex; gap:6px; align-items:center; margin:0 0 8px;">
+        <input id="all" type="checkbox"> Alle
+      </label>
+      <button id="start">Start</button>
+      <button id="cancel" class="secondary">Abbrechen</button>
+      <button id="csv" class="secondary">CSV herunterladen</button>
+    </div>
+    <div id="status" class="status">Bereit</div>
+  </section>
+
+  <section>
+    <h2>Gespeicherte Suchen</h2>
+    <div class="row">
+      <div><label for="presetName">Name</label><input id="presetName" placeholder="z. B. Dunks"></div>
+      <div><label for="presetTerm">Suchbegriff</label><input id="presetTerm" value="dunk"></div>
+      <div><label for="presetCount">Anzahl</label><input id="presetCount" value="3" style="width:90px"></div>
+      <button id="savePreset">Speichern</button>
+      <button id="newPreset" class="secondary">Neu</button>
+    </div>
+    <div id="presets"></div>
+  </section>
+
+  <section>
+    <h2>Cloud-Ergebnisse</h2>
+    <p class="muted">Lädt die verschlüsselten Tagesergebnisse aus dem öffentlichen Repository und entschlüsselt sie lokal.</p>
+    <div class="row">
+      <div>
+        <label for="cloudKey">RESULTS_KEY</label>
+        <input id="cloudKey" type="password" placeholder="einmal eintragen" autocomplete="off">
+      </div>
+      <button id="saveKey" class="secondary">Schlüssel speichern</button>
+      <div>
+        <label for="cloudDate">Datum</label>
+        <input id="cloudDate" type="date">
+      </div>
+      <button id="loadCloud">Cloud laden</button>
+      <button id="cloudCsv" class="secondary">Cloud-CSV</button>
+    </div>
+    <div id="cloudStatus" class="status"></div>
+  </section>
+
+  <section>
+    <div class="row" style="justify-content: space-between;">
+      <h2>Ergebnisse</h2>
+      <div id="countLabel" class="muted"></div>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th data-key="image">Bild</th>
+          <th data-key="product_name">Name</th>
+          <th data-key="sku">SKU</th>
+          <th data-key="brand">Marke</th>
+          <th data-key="hoechstgebot">Höchstgebot</th>
+          <th data-key="size">Größe des Höchstgebots</th>
+          <th data-key="last_sold">Letzter Verkauf</th>
+          <th data-key="timestamp">Zeit</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Verlauf</h2>
+    <div id="history"></div>
+  </section>
+</main>
+<dialog id="zoom"><img id="zoomImg" alt=""></dialog>
+<script>
+const $ = (id) => document.getElementById(id);
+let rows = [];
+let sortKey = "hoechstgebot";
+let sortDir = -1;
+let cloudDate = "";
+let poll = null;
+
+function priceValue(text) {
+  if (!text) return -1;
+  const n = Number(String(text).replace(/[^0-9.]/g, ""));
+  return Number.isFinite(n) ? n : -1;
+}
+
+function render() {
+  const body = $("rows");
+  body.innerHTML = "";
+  const sorted = [...rows].sort((a, b) => {
+    if (sortKey === "hoechstgebot") return (priceValue(a.hoechstgebot) - priceValue(b.hoechstgebot)) * sortDir;
+    return String(a[sortKey] || "").localeCompare(String(b[sortKey] || ""), "de") * sortDir;
+  });
+  for (const row of sorted) {
+    const tr = document.createElement("tr");
+    const img = row.image ? `<img class="shoe" src="/image?path=${encodeURIComponent(row.image)}" alt="">` : "";
+    const sold = [row.last_sold, row.last_sold_size].filter(Boolean).join(" · ");
+    tr.innerHTML = `<td>${img}</td><td>${row.product_name || ""}</td><td>${row.sku || ""}</td><td>${row.brand || ""}</td><td>${row.hoechstgebot || ""}</td><td>${row.size || ""}</td><td>${sold}</td><td>${row.timestamp || ""}</td>`;
+    body.appendChild(tr);
+  }
+  $("countLabel").textContent = rows.length ? `${rows.length} Schuhe` : "";
+  body.querySelectorAll("img.shoe").forEach((img) => {
+    img.onclick = () => { $("zoomImg").src = img.src; $("zoom").showModal(); };
+  });
+}
+
+async function api(path, options) {
+  const res = await fetch(path, options);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Fehler");
+  return data;
+}
+
+async function refresh() {
+  const state = await api("/api/status");
+  $("status").textContent = state.error || state.message || "";
+  $("status").className = "status" + (state.error ? " error" : "");
+  if (!cloudDate) {
+    rows = state.rows || [];
+    render();
+  }
+  if (state.running && !poll) poll = setInterval(refresh, 1000);
+  if (!state.running && poll) { clearInterval(poll); poll = null; loadHistory(); }
+}
+
+async function loadPresets() {
+  const data = await api("/api/presets");
+  const box = $("presets");
+  box.innerHTML = "";
+  for (const preset of data.presets || []) {
+    const div = document.createElement("div");
+    div.className = "preset";
+    div.innerHTML = `<button>${preset.name} · ${preset.term} · ${preset.max_items}</button><button class="secondary">Bearbeiten</button><button class="danger">Löschen</button>`;
+    const [run, edit, del] = div.querySelectorAll("button");
+    run.onclick = () => startSearch(preset.term, preset.max_items);
+    edit.onclick = () => {
+      $("presetName").value = preset.name;
+      $("presetTerm").value = preset.term;
+      $("presetCount").value = preset.max_items;
+      $("savePreset").dataset.id = preset.id;
+    };
+    del.onclick = async () => { await api("/api/presets/delete", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id: preset.id})}); loadPresets(); };
+    box.appendChild(div);
+  }
+}
+
+async function loadHistory() {
+  const data = await api("/api/history");
+  const box = $("history");
+  box.innerHTML = "";
+  for (const item of data.history || []) {
+    const div = document.createElement("div");
+    div.className = "preset";
+    const label = `${item.term} · ${item.rows} Ergebnisse · ${item.products} Schuhe`;
+    div.innerHTML = `<button class="secondary">${label}</button><span class="muted">${item.created || ""}${item.error ? " · Fehler" : ""}</span>`;
+    div.querySelector("button").onclick = async () => {
+      const run = await api("/api/history/" + item.id);
+      cloudDate = "";
+      rows = run.rows || [];
+      render();
+    };
+    box.appendChild(div);
+  }
+}
+
+async function startSearch(term, count) {
+  cloudDate = "";
+  await api("/api/start", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({term, max_items: count})});
+  refresh();
+}
+
+$("start").onclick = () => startSearch($("term").value.trim(), $("all").checked ? "alle" : $("count").value);
+$("cancel").onclick = () => api("/api/cancel", {method:"POST", headers:{"Content-Type":"application/json"}, body: "{}"}).then(refresh);
+$("csv").onclick = () => { location.href = cloudDate ? `/api/cloud/csv?date=${encodeURIComponent(cloudDate)}` : "/api/csv"; };
+$("cloudCsv").onclick = () => { if ($("cloudDate").value) location.href = `/api/cloud/csv?date=${encodeURIComponent($("cloudDate").value)}`; };
+$("savePreset").onclick = async () => {
+  await api("/api/presets", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({
+    id: $("savePreset").dataset.id || "",
+    name: $("presetName").value.trim(),
+    term: $("presetTerm").value.trim(),
+    max_items: $("presetCount").value.trim()
+  })});
+  $("savePreset").dataset.id = "";
+  loadPresets();
+};
+$("newPreset").onclick = () => { $("presetName").value = ""; $("savePreset").dataset.id = ""; };
+$("saveKey").onclick = async () => {
+  try {
+    await api("/api/cloud/key", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({key: $("cloudKey").value})});
+    $("cloudKey").value = "";
+    $("cloudStatus").textContent = "Schlüssel gespeichert.";
+  } catch (err) { $("cloudStatus").textContent = err.message; }
+};
+$("loadCloud").onclick = async () => {
+  const date = $("cloudDate").value;
+  if (!date) { $("cloudStatus").textContent = "Bitte ein Datum wählen."; return; }
+  $("cloudStatus").textContent = "Lade…";
+  try {
+    const data = await api("/api/cloud/load?date=" + encodeURIComponent(date));
+    cloudDate = date;
+    rows = data.rows || [];
+    render();
+    const status = data.status && data.status.status ? data.status.status : "ok";
+    $("cloudStatus").textContent = `${rows.length} Schuhe · ${status}`;
+  } catch (err) { $("cloudStatus").textContent = err.message; }
+};
+document.querySelectorAll("th").forEach((th) => {
+  th.onclick = () => {
+    const key = th.dataset.key;
+    if (sortKey === key) sortDir *= -1;
+    else { sortKey = key; sortDir = key === "hoechstgebot" ? -1 : 1; }
+    render();
+  };
+});
+$("zoom").onclick = () => $("zoom").close();
+
+async function boot() {
+  const cloud = await api("/api/cloud/status");
+  $("cloudStatus").textContent = cloud.has_key ? "Schlüssel ist gespeichert." : "Noch kein Schlüssel gespeichert.";
+  if (cloud.dates && cloud.dates.length) {
+    $("cloudDate").value = cloud.dates[0].date;
+  }
+  await refresh();
+  await loadPresets();
+  await loadHistory();
+}
+boot().catch((err) => { $("status").textContent = err.message; });
+</script>
+</body>
+</html>

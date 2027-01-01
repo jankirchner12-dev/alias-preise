@@ -1,0 +1,102 @@
+name: Alias Preise
+
+on:
+  schedule:
+    # GitHub cron is UTC. 06:00 UTC is 08:00 in Berlin during summer time,
+    # 07:00 UTC is 08:00 in Berlin during winter time. The job exits early
+    # unless the current Europe/Berlin hour is 08.
+    - cron: "0 6 * * *"
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - "cursor/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: alias-daily
+  cancel-in-progress: false
+
+jobs:
+  prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Zeitfenster Europe/Berlin
+        id: window
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            hour=$(TZ=Europe/Berlin date +%H)
+            if [ "$hour" != "08" ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "Übersprungen: in Europe/Berlin ist es nicht 08 Uhr."
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Python
+        if: steps.window.outputs.run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: KVM freigeben
+        if: steps.window.outputs.run == 'true'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          test -w /dev/kvm
+
+      - name: XAPK aus dem Cache
+        if: steps.window.outputs.run == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/alias
+          key: alias-xapk-${{ github.run_id }}
+          restore-keys: |
+            alias-xapk-
+
+      - name: Alias XAPK laden
+        if: steps.window.outputs.run == 'true'
+        run: python3 ci/download_app.py
+
+      - name: XAPK cachen
+        if: steps.window.outputs.run == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/alias
+          key: alias-xapk-${{ github.run_id }}
+
+      - name: Emulator, Installation, Login, Preise
+        if: steps.window.outputs.run == 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          ALIAS_EMAIL: ${{ secrets.ALIAS_EMAIL }}
+          ALIAS_PASSWORD: ${{ secrets.ALIAS_PASSWORD }}
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALIAS_XAPK: ${{ github.workspace }}/.cache/alias/alias.xapk
+          ALIAS_CI: "1"
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          cores: 2
+          ram-size: 3072M
+          heap-size: 512M
+          disk-size: 6G
+          force-avd-creation: true
+          emulator-boot-timeout: 900
+          disable-animations: true
+          pre-emulator-launch-script: python3 ci/configure_avd.py
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: python3 ci/run_daily.py

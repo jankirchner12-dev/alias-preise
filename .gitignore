@@ -1,0 +1,13 @@
+.cache/
+.work/
+*.apk
+*.xapk
+*.apks
+cloud_key.txt
+results_key
+output/
+history/
+presets.json
+__pycache__/
+*.pyc
+.DS_Store

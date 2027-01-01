@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -89,6 +90,26 @@ def install_app(xapk: Path) -> None:
     if "package:org.alias" not in packages:
         raise SystemExit("org.alias ist nach der Installation nicht vorhanden.")
     log(f"App installiert ({len(apks)} APK-Teile).")
+
+
+def search_budget(deadline_at: float, now: float, remaining_searches: int) -> float:
+    """Fair share of the remaining time. Unused time stays available later."""
+    left = max(0.0, deadline_at - now)
+    if remaining_searches <= 0:
+        return 0.0
+    return left / remaining_searches
+
+
+def run_status(products: int, incomplete: bool) -> str:
+    if products <= 0:
+        return "error"
+    if incomplete:
+        return "partial"
+    return "ok"
+
+
+def exit_code_for(status: str) -> int:
+    return 0 if status in {"ok", "partial"} else 1
 
 
 def berlin_today() -> str:
@@ -240,12 +261,19 @@ def main() -> int:
             if current is not None:
                 log(f"Fortschritt: {current}/{total if total is not None else '?'}")
 
+    deadline_at = started + DEADLINE_SEC
     for index, (term, count) in enumerate(searches, 1):
-        if time.time() - started > DEADLINE_SEC:
+        remaining = len(searches) - index + 1
+        budget = search_budget(deadline_at, time.time(), remaining)
+        if budget <= 1:
             partial = True
             log("Zeitgrenze erreicht, bisherige Ergebnisse werden gespeichert.")
             break
         log(f"Suche {index}/{len(searches)} gestartet")
+        cancel = threading.Event()
+        timer = threading.Timer(budget, cancel.set)
+        timer.daemon = True
+        timer.start()
         try:
             result = scraper.scrape(
                 term,
@@ -253,23 +281,38 @@ def main() -> int:
                 out_dir=WORK / "scrape",
                 progress=progress,
                 image_dir=image_dir,
+                cancel=cancel,
             )
         except Exception as exc:
-            alias_login.screenshot(SHOT)
-            detail = str(exc) if isinstance(exc, scraper.ScrapeError) else ""
-            message = f"Suche {index}/{len(searches)} ist fehlgeschlagen."
-            if detail:
-                message = f"{message} {detail}"
-            public = getattr(exc, "public_message", None) or f"Suche {index}/{len(searches)} ist fehlgeschlagen."
-            save_failure(results_key, message, public)
-            return 1
+            partial = True
+            partial_result = getattr(exc, "partial_result", None) or {}
+            all_rows.extend(partial_result.get("rows") or [])
+            products = len({r.get("sku") for r in all_rows if r.get("sku")})
+            log(f"Suche {index}/{len(searches)} ohne vollständiges Ergebnis, weiter mit der nächsten.")
+            continue
+        finally:
+            timer.cancel()
         all_rows.extend(result.get("rows") or [])
         products = len({r.get("sku") for r in all_rows if r.get("sku")})
+        if result.get("cancelled"):
+            partial = True
+            log("Zeitgrenze während der Suche erreicht, bisherige Ergebnisse werden gespeichert.")
+            break
+        if not result.get("products"):
+            partial = True
+            log(f"Suche {index}/{len(searches)} ohne Treffer, weiter mit der nächsten.")
+            continue
         log(f"Suche {index}/{len(searches)} fertig: {result.get('products', 0)} Schuhe")
+
+    products = len({r.get("sku") for r in all_rows if r.get("sku")})
+    status = run_status(products, partial)
+    if status == "error":
+        save_failure(results_key, "Kein Schuh gelesen.", "Kein Schuh gelesen.")
+        return 1
 
     write_plain_outputs(all_rows, image_dir)
     status_payload = {
-        "status": "partial" if partial else "ok",
+        "status": status,
         "products": products,
         "searches": len(searches),
         "date": berlin_today(),
@@ -279,7 +322,7 @@ def main() -> int:
     enc_dir = encrypt_plain(key_file, {"status.json.enc": PLAIN / "status.json"})
     publish(berlin_today(), enc_dir, status_payload["status"], products, len(searches))
     log(f"Fertig: {products} Schuhe, {len(searches)} Suchen")
-    return 0 if not partial else 1
+    return exit_code_for(status)
 
 
 if __name__ == "__main__":

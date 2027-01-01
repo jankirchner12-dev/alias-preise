@@ -17,6 +17,11 @@ def git(args: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedP
     return subprocess.run(["git", *args], cwd=cwd, check=check, capture_output=True, text=True)
 
 
+def should_keep_existing(existing_status: str, new_status: str) -> bool:
+    """A failed run must not replace a good result from the same day."""
+    return new_status == "error" and existing_status in {"ok", "partial"}
+
+
 def main() -> int:
     date = os.environ["ALIAS_RESULT_DATE"]
     status = os.environ["ALIAS_RESULT_STATUS"]
@@ -46,13 +51,6 @@ def main() -> int:
             git(["checkout", "-b", "results"], dest)
             git(["remote", "add", "origin", remote], dest)
 
-        day = dest / date
-        if day.exists():
-            shutil.rmtree(day)
-        day.mkdir(parents=True)
-        for src in sorted(enc_dir.glob("*.enc")):
-            shutil.copy2(src, day / src.name)
-
         index_path = dest / "index.json"
         index = {"runs": []}
         if index_path.exists():
@@ -60,6 +58,18 @@ def main() -> int:
                 index = json.loads(index_path.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 index = {"runs": []}
+        existing = next((r for r in index.get("runs", []) if r.get("date") == date), None)
+        if existing and should_keep_existing(str(existing.get("status", "")), status):
+            print("Vorhandenes Ergebnis dieses Tages bleibt erhalten.")
+            return 0
+
+        day = dest / date
+        if day.exists():
+            shutil.rmtree(day)
+        day.mkdir(parents=True)
+        for src in sorted(enc_dir.glob("*.enc")):
+            shutil.copy2(src, day / src.name)
+
         runs = [r for r in index.get("runs", []) if r.get("date") != date]
         runs.append({"date": date, "status": status, "products": products, "searches": searches})
         runs.sort(key=lambda r: r.get("date", ""), reverse=True)

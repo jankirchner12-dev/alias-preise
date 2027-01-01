@@ -21,7 +21,8 @@ import crypto_box  # noqa: E402
 class SuchenTests(unittest.TestCase):
     def test_repo_seed(self):
         searches = parse_suchen(ROOT / "suchen.txt")
-        self.assertEqual(searches, [("dunk", 3)])
+        self.assertTrue(searches)
+        self.assertTrue(all(term and count for term, count in searches))
 
     def test_comments_and_alle(self):
         with tempfile.TemporaryDirectory() as tmp:

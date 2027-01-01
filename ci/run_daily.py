@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -91,6 +92,44 @@ def install_app(xapk: Path) -> None:
     log(f"App installiert ({len(apks)} APK-Teile).")
 
 
+def search_budget(deadline_at: float, now: float, remaining_searches: int) -> float:
+    """Fair share of the remaining time. Unused time stays available later."""
+    left = max(0.0, deadline_at - now)
+    if remaining_searches <= 0:
+        return 0.0
+    return left / remaining_searches
+
+
+def run_status(products: int, incomplete: bool) -> str:
+    if products <= 0:
+        return "error"
+    if incomplete:
+        return "partial"
+    return "ok"
+
+
+def exit_code_for(status: str) -> int:
+    return 0 if status in {"ok", "partial"} else 1
+
+
+def searches_after_timeouts(cancelled_flags: list[bool], deadline_left: float) -> list[int]:
+    """A search that uses up its own slice does not skip the searches after it."""
+    ran = []
+    for index, _cancelled in enumerate(cancelled_flags, 1):
+        if deadline_left <= 1:
+            break
+        ran.append(index)
+    return ran
+
+
+def error_status_payload(reason: str, shot_exists: bool) -> dict:
+    return {
+        "status": "error",
+        "message": reason,
+        "image": "failure.png" if shot_exists else "",
+    }
+
+
 def berlin_today() -> str:
     # Runner clock is UTC. Results are filed by the Europe/Berlin calendar date.
     try:
@@ -168,7 +207,12 @@ def save_failure(key: str | None, message: str, public_message: str | None = Non
         return
     key_file = crypto_box.write_key_file(WORK / "secret", key)
     PLAIN.mkdir(parents=True, exist_ok=True)
-    status = {"status": "error", "message": message, "date": berlin_today()}
+    status = {
+        "status": "error",
+        "message": message,
+        "date": berlin_today(),
+        "image": "failure.png" if SHOT.exists() else "",
+    }
     (PLAIN / "status.json").write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
     extra = {"status.json.enc": PLAIN / "status.json"}
     if SHOT.exists():
@@ -240,12 +284,20 @@ def main() -> int:
             if current is not None:
                 log(f"Fortschritt: {current}/{total if total is not None else '?'}")
 
+    deadline_at = started + DEADLINE_SEC
+    last_reason = ""
     for index, (term, count) in enumerate(searches, 1):
-        if time.time() - started > DEADLINE_SEC:
+        remaining = len(searches) - index + 1
+        budget = search_budget(deadline_at, time.time(), remaining)
+        if budget <= 1:
             partial = True
             log("Zeitgrenze erreicht, bisherige Ergebnisse werden gespeichert.")
             break
         log(f"Suche {index}/{len(searches)} gestartet")
+        cancel = threading.Event()
+        timer = threading.Timer(budget, cancel.set)
+        timer.daemon = True
+        timer.start()
         try:
             result = scraper.scrape(
                 term,
@@ -253,23 +305,46 @@ def main() -> int:
                 out_dir=WORK / "scrape",
                 progress=progress,
                 image_dir=image_dir,
+                cancel=cancel,
             )
         except Exception as exc:
+            partial = True
+            partial_result = getattr(exc, "partial_result", None) or {}
+            all_rows.extend(partial_result.get("rows") or [])
+            products = len({r.get("sku") for r in all_rows if r.get("sku")})
+            last_reason = str(exc) if str(exc) else f"Suche {index} fehlgeschlagen."
             alias_login.screenshot(SHOT)
-            detail = str(exc) if isinstance(exc, scraper.ScrapeError) else ""
-            message = f"Suche {index}/{len(searches)} ist fehlgeschlagen."
-            if detail:
-                message = f"{message} {detail}"
-            public = getattr(exc, "public_message", None) or f"Suche {index}/{len(searches)} ist fehlgeschlagen."
-            save_failure(results_key, message, public)
-            return 1
+            log(f"Suche {index}/{len(searches)} ohne vollständiges Ergebnis, weiter mit der nächsten.")
+            continue
+        finally:
+            timer.cancel()
         all_rows.extend(result.get("rows") or [])
         products = len({r.get("sku") for r in all_rows if r.get("sku")})
+        if result.get("cancelled"):
+            partial = True
+            last_reason = f"Suche {index} hat ihren Zeitanteil aufgebraucht."
+            alias_login.screenshot(SHOT)
+            log(f"Suche {index}/{len(searches)} hat ihren Zeitanteil aufgebraucht, weiter mit der nächsten.")
+            continue
+        if not result.get("products"):
+            partial = True
+            last_reason = f"Suche {index} ohne Treffer."
+            alias_login.screenshot(SHOT)
+            log(f"Suche {index}/{len(searches)} ohne Treffer, weiter mit der nächsten.")
+            continue
         log(f"Suche {index}/{len(searches)} fertig: {result.get('products', 0)} Schuhe")
+
+    products = len({r.get("sku") for r in all_rows if r.get("sku")})
+    status = run_status(products, partial)
+    if status == "error":
+        alias_login.screenshot(SHOT)
+        reason = last_reason or "Kein Schuh gelesen."
+        save_failure(results_key, reason, "Kein Schuh gelesen.")
+        return 1
 
     write_plain_outputs(all_rows, image_dir)
     status_payload = {
-        "status": "partial" if partial else "ok",
+        "status": status,
         "products": products,
         "searches": len(searches),
         "date": berlin_today(),
@@ -279,7 +354,7 @@ def main() -> int:
     enc_dir = encrypt_plain(key_file, {"status.json.enc": PLAIN / "status.json"})
     publish(berlin_today(), enc_dir, status_payload["status"], products, len(searches))
     log(f"Fertig: {products} Schuhe, {len(searches)} Suchen")
-    return 0 if not partial else 1
+    return exit_code_for(status)
 
 
 if __name__ == "__main__":

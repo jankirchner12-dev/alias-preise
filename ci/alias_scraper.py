@@ -28,6 +28,7 @@ ACTIVITY = "org.alias/com.onesell.android.main.MainActivity"
 
 BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 SKU_RE = re.compile(r"^[A-Z0-9]{2,12}(?:[- ][A-Z0-9]{1,6}){0,2}$")
+SKU_BUTTONS = {"SELL", "INFO", "SEARCH", "SHOES", "APPAREL", "ALL", "NEW", "SOLD"}
 SIZE_RE = re.compile(r"^\d{1,2}(?:\.5)?$")
 PRICE_RE = re.compile(r"^[\$€£]\s?[\d.,]+\s?[KkMm]?$")
 LAST_SOLD_RE = re.compile(
@@ -320,13 +321,42 @@ def clear_and_type(nodes: list[Node], term: str) -> None:
     pause(3.2)
 
 
+def looks_like_sku(text: str) -> bool:
+    """True for Nike, Vans, adidas, New Balance and Asics style SKUs.
+
+    Names, sizes, prices, years and buttons are not SKUs. A space is allowed
+    but not required.
+    """
+    t = (text or "").strip()
+    if not t or t.upper() in SKU_BUTTONS:
+        return False
+    if SIZE_RE.match(t) or PRICE_RE.match(t):
+        return False
+    if re.fullmatch(r"(?:19|20)\d{2}", t):
+        return False
+    # Youth and kids sizes such as 6Y, 10C, 10.5C. Plain sizes are already rejected.
+    if re.fullmatch(r"\d{1,2}(?:\.5)?[A-Za-z]", t):
+        return False
+    # On Running and similar dotted SKUs, for example 61.98965.
+    if re.fullmatch(r"\d{2}\.\d{4,6}", t):
+        return True
+    if not SKU_RE.match(t):
+        return False
+    if not any(c.isdigit() for c in t):
+        return False
+    if any(c.isalpha() for c in t):
+        return True
+    # Jordan and Puma SKUs are digits with a space, for example 554724 058.
+    return " " in t
+
+
 def parse_results(nodes: list[Node]) -> list[dict]:
     skus = []
     for n in nodes:
         t = n.text.strip()
         if n.x1 < 250 or n.x1 > 700:
             continue
-        if SKU_RE.match(t) and any(c.isdigit() for c in t) and " " in t:
+        if looks_like_sku(t):
             skus.append(n)
     skus.sort(key=lambda n: n.y1)
     rows = []

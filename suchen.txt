@@ -1,0 +1,5 @@
+# Eine Suche pro Zeile: Suchbegriff; Anzahl
+# Anzahl ist eine Zahl oder alle (alle Treffer, Sicherheitsgrenze 500)
+# Beispiel:
+# jordan 1; alle
+dunk; 3

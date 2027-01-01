@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Daily Alias price run inside the GitHub Actions emulator. Read-only."""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import alias_scraper as scraper  # noqa: E402
+import crypto_box  # noqa: E402
+import login as alias_login  # noqa: E402
+from suchen import parse_suchen  # noqa: E402
+
+WORK = ROOT / ".work"
+PLAIN = WORK / "plain"
+SHOT = WORK / "login_state.png"
+# Leave headroom under the workflow timeout so encrypted results can still be pushed.
+DEADLINE_SEC = 270 * 60
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def mask_secrets() -> None:
+    for name in ("ALIAS_EMAIL", "ALIAS_PASSWORD", "RESULTS_KEY"):
+        value = os.environ.get(name) or ""
+        if value:
+            print(f"::add-mask::{value}", flush=True)
+
+
+def adb(*args: str, timeout: int = 60) -> str:
+    proc = subprocess.run(["adb", *args], capture_output=True, timeout=timeout)
+    return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def wait_boot() -> None:
+    adb("wait-for-device", timeout=120)
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        if adb("shell", "getprop", "sys.boot_completed") == "1":
+            return
+        time.sleep(2)
+    raise SystemExit("Emulator ist nicht vollständig gestartet.")
+
+
+def force_display() -> None:
+    adb("shell", "wm", "size", "1080x2400")
+    adb("shell", "wm", "density", "420")
+    size = adb("shell", "wm", "size")
+    log(f"Display: {size.replace(chr(10), ' ')}")
+
+
+def install_app(xapk: Path) -> None:
+    extract = WORK / "xapk"
+    if extract.exists():
+        shutil.rmtree(extract)
+    extract.mkdir(parents=True)
+    with zipfile.ZipFile(xapk) as zf:
+        zf.extractall(extract)
+    apks = sorted(extract.glob("*.apk"))
+    if not any(p.name == "org.alias.apk" for p in apks):
+        raise SystemExit("XAPK enthält org.alias.apk nicht.")
+    cmd = ["adb", "install-multiple", "-r", "-g", *[str(p) for p in apks]]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0 or "Success" not in out:
+        # Some emulator images reject -g. Retry without granting runtime permissions.
+        proc = subprocess.run(
+            ["adb", "install-multiple", "-r", *[str(p) for p in apks]],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0 or "Success" not in out:
+        raise SystemExit("Installation der Alias-App ist fehlgeschlagen.")
+    packages = adb("shell", "pm", "list", "packages", "org.alias")
+    if "package:org.alias" not in packages:
+        raise SystemExit("org.alias ist nach der Installation nicht vorhanden.")
+    log(f"App installiert ({len(apks)} APK-Teile).")
+
+
+def berlin_today() -> str:
+    # Runner clock is UTC. Results are filed by the Europe/Berlin calendar date.
+    try:
+        from zoneinfo import ZoneInfo
+        now = dt.datetime.now(ZoneInfo("Europe/Berlin"))
+    except Exception:
+        now = dt.datetime.now().astimezone()
+    return now.date().isoformat()
+
+
+def write_plain_outputs(rows: list[dict], image_dir: Path) -> None:
+    PLAIN.mkdir(parents=True, exist_ok=True)
+    summary = scraper.aggregate_shoes(rows)
+    # Store image file names only, never runner paths.
+    for row in summary:
+        image = Path(str(row.get("image") or "")).name
+        row["image"] = image
+    for row in rows:
+        row["image"] = Path(str(row.get("image") or "")).name
+
+    with (PLAIN / "shoes.csv").open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=scraper.SUMMARY_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for row in summary:
+            writer.writerow({k: row.get(k, "") for k in scraper.SUMMARY_FIELDS})
+    (PLAIN / "data.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    with (PLAIN / "sizes.csv").open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=scraper.FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: row.get(k, "") for k in scraper.FIELDS})
+
+    images_zip = PLAIN / "images.zip"
+    with zipfile.ZipFile(images_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if image_dir.exists():
+            for png in sorted(image_dir.glob("*.png")):
+                zf.write(png, arcname=png.name)
+
+
+def encrypt_plain(key_file: Path, extra: dict[str, Path] | None = None) -> Path:
+    enc_dir = WORK / "enc"
+    if enc_dir.exists():
+        shutil.rmtree(enc_dir)
+    enc_dir.mkdir(parents=True)
+    files = {
+        "shoes.csv.enc": PLAIN / "shoes.csv",
+        "sizes.csv.enc": PLAIN / "sizes.csv",
+        "data.json.enc": PLAIN / "data.json",
+        "images.zip.enc": PLAIN / "images.zip",
+    }
+    if extra:
+        files.update(extra)
+    for name, src in files.items():
+        if src.exists():
+            crypto_box.encrypt_file(src, enc_dir / name, key_file)
+    return enc_dir
+
+
+def publish(date: str, enc_dir: Path, status: str, products: int, searches: int) -> None:
+    env = os.environ.copy()
+    env["ALIAS_RESULT_DATE"] = date
+    env["ALIAS_RESULT_STATUS"] = status
+    env["ALIAS_RESULT_PRODUCTS"] = str(products)
+    env["ALIAS_RESULT_SEARCHES"] = str(searches)
+    env["ALIAS_ENC_DIR"] = str(enc_dir)
+    proc = subprocess.run([sys.executable, str(ROOT / "ci" / "publish_results.py")], env=env)
+    if proc.returncode != 0:
+        raise SystemExit("Verschlüsselte Ergebnisse konnten nicht auf den Branch results geschrieben werden.")
+
+
+def save_failure(key: str | None, message: str) -> None:
+    log(message)
+    if not key:
+        log("Kein RESULTS_KEY: Screenshot wird nicht veröffentlicht.")
+        return
+    key_file = crypto_box.write_key_file(WORK / "secret", key)
+    PLAIN.mkdir(parents=True, exist_ok=True)
+    status = {"status": "error", "message": message, "date": berlin_today()}
+    (PLAIN / "status.json").write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
+    extra = {"status.json.enc": PLAIN / "status.json"}
+    if SHOT.exists():
+        extra["failure.png.enc"] = SHOT
+    # Empty tables so the Mac app can still open the day.
+    if not (PLAIN / "shoes.csv").exists():
+        write_plain_outputs([], WORK / "images")
+    enc_dir = encrypt_plain(key_file, extra)
+    publish(berlin_today(), enc_dir, "error", 0, 0)
+
+
+def main() -> int:
+    os.environ["ALIAS_CI"] = "1"
+    mask_secrets()
+    started = time.time()
+    WORK.mkdir(parents=True, exist_ok=True)
+    xapk = Path(os.environ.get("ALIAS_XAPK", str(ROOT / ".cache" / "alias" / "alias.xapk")))
+
+    log("Emulator: warte auf vollständigen Start")
+    wait_boot()
+    force_display()
+    log("Emulator bereit")
+
+    install_app(xapk)
+
+    try:
+        nodes = alias_login.wait_for_login_screen(WORK / "ui.xml", SHOT)
+    except alias_login.LoginError as exc:
+        key = os.environ.get("RESULTS_KEY") or None
+        save_failure(key, str(exc))
+        return 1
+    if alias_login.is_onboarding(nodes) or alias_login.is_search(nodes) or alias_login.edit_fields(nodes):
+        log("Login-Bildschirm erreicht")
+    else:
+        save_failure(os.environ.get("RESULTS_KEY") or None, "Login-Bildschirm wurde nicht erkannt.")
+        return 1
+
+    try:
+        email, password, results_key = alias_login.require_secrets()
+    except alias_login.LoginError as exc:
+        log(str(exc))
+        return 1
+
+    try:
+        alias_login.login(email, password, WORK)
+    except alias_login.LoginError as exc:
+        save_failure(results_key, str(exc))
+        return 1
+
+    searches = parse_suchen(ROOT / "suchen.txt")
+    log(f"Suchen: {len(searches)}")
+    image_dir = WORK / "images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    all_rows: list[dict] = []
+    products = 0
+    partial = False
+
+    def progress(event: dict) -> None:
+        # Counts only. No product names, SKUs, or prices.
+        if event.get("phase") in {"product", "done", "end"} and event.get("message"):
+            current = event.get("current")
+            total = event.get("total")
+            if current is not None:
+                log(f"Fortschritt: {current}/{total if total is not None else '?'}")
+
+    for index, (term, count) in enumerate(searches, 1):
+        if time.time() - started > DEADLINE_SEC:
+            partial = True
+            log("Zeitgrenze erreicht, bisherige Ergebnisse werden gespeichert.")
+            break
+        log(f"Suche {index}/{len(searches)} gestartet")
+        try:
+            result = scraper.scrape(
+                term,
+                count,
+                out_dir=WORK / "scrape",
+                progress=progress,
+                image_dir=image_dir,
+            )
+        except Exception:
+            save_failure(results_key, f"Suche {index}/{len(searches)} ist fehlgeschlagen.")
+            return 1
+        all_rows.extend(result.get("rows") or [])
+        products = len({r.get("sku") for r in all_rows if r.get("sku")})
+        log(f"Suche {index}/{len(searches)} fertig: {result.get('products', 0)} Schuhe")
+
+    write_plain_outputs(all_rows, image_dir)
+    status_payload = {
+        "status": "partial" if partial else "ok",
+        "products": products,
+        "searches": len(searches),
+        "date": berlin_today(),
+    }
+    (PLAIN / "status.json").write_text(json.dumps(status_payload), encoding="utf-8")
+    key_file = crypto_box.write_key_file(WORK / "secret", results_key)
+    enc_dir = encrypt_plain(key_file, {"status.json.enc": PLAIN / "status.json"})
+    publish(berlin_today(), enc_dir, status_payload["status"], products, len(searches))
+    log(f"Fertig: {products} Schuhe, {len(searches)} Suchen")
+    return 0 if not partial else 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        # Never echo exception text; it could include UI content.
+        log("Unerwarteter Fehler im Tageslauf.")
+        key = os.environ.get("RESULTS_KEY") or None
+        try:
+            alias_login.screenshot(SHOT)
+        except Exception:
+            pass
+        try:
+            save_failure(key, "Unerwarteter Fehler im Tageslauf.")
+        except Exception:
+            pass
+        raise SystemExit(1)

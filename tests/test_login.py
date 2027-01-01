@@ -97,5 +97,68 @@ class FieldLayoutTests(unittest.TestCase):
         self.assertNotIn("keyevent 111", source)
 
 
+CURRENCY = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy>
+  <node text="alias" class="android.widget.TextView" clickable="false" password="false" bounds="[40,80][180,140]" />
+  <node text="START LISTING" class="android.widget.Button" clickable="true" password="false" bounds="[80,900][1000,1020]" />
+  <node text="View Local Currency" class="android.widget.TextView" clickable="false" password="false" bounds="[120,700][900,780]" />
+  <node text="Update to EUR" class="android.widget.Button" clickable="true" password="false" bounds="[120,1500][960,1620]" />
+  <node text="Update Later" class="android.widget.Button" clickable="true" password="false" bounds="[120,1660][960,1780]" />
+</hierarchy>
+"""
+
+HOME = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy>
+  <node text="alias" class="android.widget.TextView" clickable="false" password="false" bounds="[40,80][180,140]" />
+  <node text="Finish Account Setup" class="android.widget.TextView" clickable="false" password="false" bounds="[80,220][700,280]" />
+  <node text="START LISTING" class="android.widget.Button" clickable="true" password="false" bounds="[80,900][1000,1020]" />
+  <node text="Link Accounts" class="android.widget.Button" clickable="true" password="false" bounds="[80,1100][1000,1200]" />
+  <node text="Add Payment Method" class="android.widget.Button" clickable="true" password="false" bounds="[80,1260][1000,1360]" />
+  <node text="SEARCH" class="android.widget.TextView" clickable="true" password="false" bounds="[200,2200][360,2300]" />
+</hierarchy>
+"""
+
+UNKNOWN = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy>
+  <node text="Please confirm this device" class="android.widget.TextView" clickable="false" password="false" bounds="[120,700][900,780]" />
+  <node text="Continue" class="android.widget.Button" clickable="true" password="false" bounds="[120,1500][960,1620]" />
+</hierarchy>
+"""
+
+
+class PostLoginTests(unittest.TestCase):
+    def test_currency_dialog_chooses_update_later_only(self):
+        nodes = login.nodes_from_xml(CURRENCY)
+        self.assertTrue(login.is_currency_dialog(nodes))
+        chosen = login.update_later_node(nodes)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.label, "Update Later")
+        self.assertNotEqual(chosen.label, "Update to EUR")
+        self.assertFalse(login.login_succeeded(nodes))
+        source = (ROOT / "ci" / "login.py").read_text(encoding="utf-8")
+        self.assertIn('node.label.lower() == "update later"', source)
+        self.assertNotIn('tap(.*Update to EUR', source)
+
+    def test_home_page_counts_as_login_success(self):
+        nodes = login.nodes_from_xml(HOME)
+        self.assertTrue(login.is_home(nodes))
+        self.assertTrue(login.login_succeeded(nodes))
+        self.assertFalse(login.is_unknown_dialog(nodes))
+        self.assertIsNone(login.update_later_node(nodes))
+
+    def test_home_with_currency_window_is_not_success_yet(self):
+        nodes = login.nodes_from_xml(CURRENCY)
+        self.assertTrue(login.is_currency_dialog(nodes))
+        self.assertFalse(login.login_succeeded(nodes))
+        self.assertEqual(login.update_later_node(nodes).label, "Update Later")
+
+    def test_unknown_dialog_is_rejected(self):
+        nodes = login.nodes_from_xml(UNKNOWN)
+        self.assertTrue(login.is_unknown_dialog(nodes))
+        self.assertFalse(login.login_succeeded(nodes))
+        self.assertFalse(login.is_home(nodes))
+        self.assertFalse(login.is_currency_dialog(nodes))
+
+
 if __name__ == "__main__":
     unittest.main()

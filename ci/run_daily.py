@@ -200,7 +200,13 @@ def main() -> int:
         key = os.environ.get("RESULTS_KEY") or None
         save_failure(key, str(exc))
         return 1
-    if alias_login.is_onboarding(nodes) or alias_login.is_search(nodes) or alias_login.edit_fields(nodes):
+    if (
+        alias_login.is_onboarding(nodes)
+        or alias_login.is_search(nodes)
+        or alias_login.edit_fields(nodes)
+        or alias_login.is_home(nodes)
+        or alias_login.is_currency_dialog(nodes)
+    ):
         log("Login-Bildschirm erreicht")
     else:
         save_failure(os.environ.get("RESULTS_KEY") or None, "Login-Bildschirm wurde nicht erkannt.")
@@ -248,8 +254,13 @@ def main() -> int:
                 progress=progress,
                 image_dir=image_dir,
             )
-        except Exception:
-            save_failure(results_key, f"Suche {index}/{len(searches)} ist fehlgeschlagen.")
+        except Exception as exc:
+            alias_login.screenshot(SHOT)
+            detail = str(exc) if isinstance(exc, scraper.ScrapeError) else ""
+            message = f"Suche {index}/{len(searches)} ist fehlgeschlagen."
+            if detail:
+                message = f"{message} {detail}"
+            save_failure(results_key, message)
             return 1
         all_rows.extend(result.get("rows") or [])
         products = len({r.get("sku") for r in all_rows if r.get("sku")})

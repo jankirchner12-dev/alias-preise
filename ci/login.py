@@ -294,16 +294,39 @@ def password_field(nodes: list[Node]) -> Node | None:
     return None
 
 
+def sign_in_matches(nodes: list[Node]) -> list[Node]:
+    return [node for node in nodes if node.label.lower() == "sign in"]
+
+
+def choose_sign_in_button(nodes: list[Node]) -> Node | None:
+    """Pick the Sign In button, not the heading with the same text.
+
+    The heading sits at the top. The button is the lowest match below the
+    password field. If no password field is visible, use the lowest match.
+    """
+    matches = sign_in_matches(nodes)
+    if not matches:
+        return None
+    secret = password_field(nodes)
+    if secret is not None:
+        below = [node for node in matches if node.cy > secret.y2]
+        if not below:
+            return None
+        return max(below, key=lambda node: (node.cy, node.y1))
+    return max(matches, key=lambda node: (node.cy, node.y1))
+
+
 def submit(nodes: list[Node]) -> bool:
-    for label in ("sign in", "log in", "login", "continue", "next", "anmelden", "weiter"):
-        node = find_label(nodes, label, exact=True)
-        if node and "sign up" not in node.label.lower():
-            tap(node)
-            return True
-    node = find_label(nodes, "sign in", "log in", "continue", "next")
-    if node and "sign up" not in node.label.lower() and "already have" not in node.label.lower():
-        tap(node)
+    button = choose_sign_in_button(nodes)
+    if button is not None:
+        tap(button)
         return True
+    # Email-only step: Continue/Next, never the Sign In heading.
+    for label in ("log in", "login", "continue", "next", "anmelden", "weiter"):
+        found = [node for node in nodes if node.label.lower() == label]
+        if found:
+            tap(max(found, key=lambda node: (node.cy, node.y1)))
+            return True
     return False
 
 
@@ -365,6 +388,45 @@ def fill_field(node: Node, value: str) -> None:
     clear_field(node)
     type_text(value)
     time.sleep(0.4)
+
+
+def finish_submit(tmp: Path, shot: Path, timeout: float = 12) -> None:
+    """After Sign In, wait until the login page is gone. Do not submit again."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        nodes = dump_nodes(tmp)
+        if dismiss_permissions(nodes):
+            continue
+        if needs_verification(nodes):
+            screenshot(shot)
+            raise LoginError(
+                "Alias verlangt einen Bestätigungscode oder eine zusätzliche Prüfung. "
+                "Der Lauf wurde abgebrochen."
+            )
+        if is_search(nodes) and not is_onboarding(nodes):
+            print("Anmeldung erfolgreich.")
+            return
+        if not is_login_form(nodes) and not is_onboarding(nodes):
+            # Page changed, search UI may still be loading.
+            time.sleep(1.0)
+            nodes = dump_nodes(tmp)
+            if is_search(nodes) and not is_onboarding(nodes):
+                print("Anmeldung erfolgreich.")
+                return
+        time.sleep(1.0)
+    screenshot(shot)
+    nodes = dump_nodes(tmp)
+    if needs_verification(nodes):
+        raise LoginError(
+            "Alias verlangt einen Bestätigungscode oder eine zusätzliche Prüfung. "
+            "Der Lauf wurde abgebrochen."
+        )
+    if is_login_form(nodes) or sign_in_matches(nodes):
+        raise LoginError(
+            "Sign-In-Button gedrückt, aber Anmeldeseite noch sichtbar – "
+            "Login fehlgeschlagen oder falsche Zugangsdaten"
+        )
+    raise LoginError("Anmeldung hat den Suchbildschirm nicht erreicht. Unerwarteter App-Zustand.")
 
 
 def email_was_entered(nodes: list[Node], email: str) -> bool | None:
@@ -441,8 +503,8 @@ def login(email: str, password: str, work: Path) -> None:
                 # ENTER only submits the still-visible login form. ESCAPE is not used:
                 # it can close the page, and that could not be ruled out here.
                 shell("input keyevent 66")
-            time.sleep(2.5)
-            continue
+            finish_submit(tmp, shot)
+            return
 
         if mail is not None and secret is None and not typed_email:
             print("Zuerst nur das E-Mail-Feld sichtbar.")
@@ -465,8 +527,8 @@ def login(email: str, password: str, work: Path) -> None:
             typed_password = True
             if not submit(nodes):
                 shell("input keyevent 66")
-            time.sleep(2.5)
-            continue
+            finish_submit(tmp, shot)
+            return
 
         if typed_email and typed_password:
             blob = labels(nodes).lower()

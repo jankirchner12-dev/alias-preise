@@ -1,0 +1,16 @@
+{
+  "runs": [
+    {
+      "date": "2027-01-02",
+      "status": "partial",
+      "products": 2907,
+      "searches": 13
+    },
+    {
+      "date": "2027-01-01",
+      "status": "ok",
+      "products": 10,
+      "searches": 1
+    }
+  ]
+}

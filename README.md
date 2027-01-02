@@ -1,6 +1,6 @@
 # Alias Preise
 
-Täglicher Lauf in GitHub Actions: Ein Android-Emulator startet die App **alias** (`org.alias`), meldet sich an, liest Preise und speichert die Ergebnisse verschlüsselt. Es wird nichts eingestellt, verkauft oder am Konto geändert. **Start Listing** und vergleichbare Schaltflächen werden nicht angetippt.
+Lauf in GitHub Actions, der ohne Pause den nächsten Lauf startet: Ein Android-Emulator startet die App **alias** (`org.alias`), meldet sich an, liest Preise und speichert die Ergebnisse verschlüsselt. Es wird nichts eingestellt, verkauft oder am Konto geändert. **Start Listing** und vergleichbare Schaltflächen werden nicht angetippt.
 
 Das Repository ist öffentlich. Öffentlich sichtbar sind nur der Code, die Suchliste und eine Übersicht mit Datum, Status und Anzahl. Preise, Produktnamen, SKUs und Bilder liegen nur verschlüsselt auf dem Branch `results`.
 
@@ -37,20 +37,15 @@ jordan 1; alle
 
 ## Lauf starten
 
-Automatisch jeden Tag um **08:00 Europe/Berlin**.
+Es gibt keinen täglichen 08:00-Start und keinen Start durch einen Push. Ein Push auf `main`, auch wenn die Mac-App `suchen.txt` speichert, startet keinen Lauf.
 
-Manuell: **Actions** → **Alias Preise** → **Run workflow**.
+Die Läufe hängen aneinander: Am Ende von **save** startet der Workflow den nächsten Lauf auf `main`, auch wenn einzelne VMs fehlgeschlagen sind. So bleibt genau eine Kette.
 
-Ein Push auf `main` startet denselben Lauf.
+Manuell starten oder die Kette neu starten: **Actions** → **Alias Preise** → **Run workflow**. Vorher prüfen, dass kein Lauf dieses Workflows mehr wartet oder läuft.
 
-## Uhrzeit und Sommerzeit
+Kette stoppen: Repository-Variable `DAUERLAUF` auf `aus` setzen. In GitHub: **Settings** → **Secrets and variables** → **Actions** → **Variables**. Der gerade laufende Lauf endet noch, der nächste startet dann nicht. Ohne diese Variable, oder mit einem anderen Wert, ist die Kette an.
 
-GitHub-Zeitpläne laufen in UTC. Der Workflow ist deshalb zweimal eingetragen: `06:00 UTC` und `07:00 UTC`. Er arbeitet nur, wenn es in Europe/Berlin gerade 08 Uhr ist.
-
-- Winterzeit: 08:00 Berlin = 07:00 UTC
-- Sommerzeit: 08:00 Berlin = 06:00 UTC
-
-Der jeweils andere Termin beendet sich sofort wieder. Ohne diese Prüfung würde ein fester UTC-Termin im Sommer um eine Stunde verrutschen.
+Die Kette startet nicht weiter, wenn der Gesamtstatus `error` ist oder die Mehrheit der VMs abgemeldet, gesperrt oder nach einer Sicherheitsabfrage beendet wurde. Der Grund steht nur in der verschlüsselten `status.json`. Im öffentlichen Log steht dann nur, dass der nächste Lauf nicht gestartet wird.
 
 ## Minuten
 

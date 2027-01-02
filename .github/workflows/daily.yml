@@ -1,17 +1,7 @@
 name: Alias Preise
 
 on:
-  schedule:
-    # GitHub cron is UTC. 06:00 UTC is 08:00 in Berlin during summer time,
-    # 07:00 UTC is 08:00 in Berlin during winter time. The job exits early
-    # unless the current Europe/Berlin hour is 08.
-    - cron: "0 6 * * *"
-    - cron: "0 7 * * *"
   workflow_dispatch:
-  push:
-    branches:
-      - main
-      - "cursor/**"
 
 permissions:
   contents: read
@@ -24,7 +14,6 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      run: ${{ steps.window.outputs.run }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - name: Checkout
@@ -32,26 +21,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Zeitfenster Europe/Berlin
-        id: window
-        run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            hour=$(TZ=Europe/Berlin date +%H)
-            if [ "$hour" != "08" ]; then
-              echo "run=false" >> "$GITHUB_OUTPUT"
-              echo "Übersprungen: in Europe/Berlin ist es nicht 08 Uhr."
-              exit 0
-            fi
-          fi
-          echo "run=true" >> "$GITHUB_OUTPUT"
-
       - name: Suchen verteilen
         id: plan
-        if: steps.window.outputs.run == 'true'
         run: python3 ci/plan.py
 
       - name: XAPK aus dem Cache
-        if: steps.window.outputs.run == 'true'
         uses: actions/cache/restore@v4
         with:
           path: .cache/alias
@@ -60,11 +34,9 @@ jobs:
             alias-xapk-
 
       - name: Alias XAPK laden
-        if: steps.window.outputs.run == 'true'
         run: python3 ci/download_app.py
 
       - name: XAPK cachen
-        if: steps.window.outputs.run == 'true'
         uses: actions/cache/save@v4
         with:
           path: .cache/alias
@@ -72,7 +44,7 @@ jobs:
 
   prices:
     needs: plan
-    if: needs.plan.outputs.run == 'true'
+    if: needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions:
@@ -142,11 +114,12 @@ jobs:
 
   save:
     needs: [plan, prices]
-    if: always() && needs.plan.outputs.run == 'true' && needs.plan.result == 'success'
+    if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
+      actions: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -173,3 +146,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ALIAS_ARTIFACTS: ${{ github.workspace }}/.work/artifacts
         run: python3 ci/save_run.py
+
+      - name: Nächsten Lauf starten
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DAUERLAUF: ${{ vars.DAUERLAUF }}
+        run: python3 ci/chain.py

@@ -37,8 +37,8 @@ LAST_SOLD_RE = re.compile(
 )
 
 Progress = Optional[Callable[[dict], None]]
-ALL_LIMIT = 0  # "alle" has no shoe cap. Time is limited by the run deadline.
-ALL_SCROLL_LIMIT = 20000
+ALL_MAX_ITEMS = 1000  # "alle" checks at most the first 1000 shoes of a search.
+ALL_SCROLL_LIMIT = 1500
 _active_cancel = None
 
 
@@ -563,6 +563,10 @@ def iter_all_result_cards(tmp: Path, ctx: Optional[dict] = None):
             seen.add(c["sku"])
             added += 1
             yield c
+            if len(seen) >= ALL_MAX_ITEMS:
+                if ctx is not None:
+                    ctx["limit_reached"] = True
+                return
         stagnant = stagnant + 1 if added == 0 else 0
         if stagnant >= 3:
             confirm_results_list(tmp, ctx.get("term", "") if ctx else "")

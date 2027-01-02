@@ -91,6 +91,15 @@ class RunPolicyTests(unittest.TestCase):
         self.assertFalse(publish_results.should_keep_existing("ok", "partial"))
         self.assertFalse(publish_results.should_keep_existing("", "error"))
 
+    def test_alle_is_capped_at_1000(self):
+        spec = importlib.util.spec_from_file_location("ci_alias_scraper_cap", ROOT / "ci" / "alias_scraper.py")
+        capped = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(capped)
+        self.assertEqual(capped.ALL_MAX_ITEMS, 1000)
+        self.assertGreaterEqual(capped.ALL_SCROLL_LIMIT, capped.ALL_MAX_ITEMS)
+        source = (ROOT / "ci" / "alias_scraper.py").read_text(encoding="utf-8")
+        self.assertIn("len(seen) >= ALL_MAX_ITEMS", source)
+
     def test_deadline_cancel_is_wired_into_scrape(self):
         source = (ROOT / "ci" / "run_daily.py").read_text(encoding="utf-8")
         self.assertIn("cancel=cancel", source)

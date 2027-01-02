@@ -936,6 +936,12 @@ def _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus, refre
     discovered = {}
     for idx, card in enumerate(iterator, 1):
         check_cancel()
+        screen = dump_nodes(tmp)
+        blob = labels(screen).lower()
+        if ("sign in" in blob or "sign up" in blob) and not is_product(screen) and not is_search(screen):
+            raise ScrapeError("Alias hat diese VM abgemeldet")
+        if any(word in blob for word in ("verification", "security check", "bestätigungscode")):
+            raise ScrapeError("Alias hat diese VM abgemeldet")
         ctx["seen"] = idx
         order[card["sku"]] = idx
         discovered[card["sku"]] = card

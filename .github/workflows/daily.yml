@@ -14,16 +14,18 @@ on:
       - "cursor/**"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: alias-daily
   cancel-in-progress: false
 
 jobs:
-  prices:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    outputs:
+      run: ${{ steps.window.outputs.run }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,24 +45,10 @@ jobs:
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
 
-      - name: Python
+      - name: Suchen verteilen
+        id: plan
         if: steps.window.outputs.run == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Pillow
-        if: steps.window.outputs.run == 'true'
-        run: pip install pillow==13.0.0
-
-      - name: KVM freigeben
-        if: steps.window.outputs.run == 'true'
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
-          test -w /dev/kvm
+        run: python3 ci/plan.py
 
       - name: XAPK aus dem Cache
         if: steps.window.outputs.run == 'true'
@@ -82,8 +70,46 @@ jobs:
           path: .cache/alias
           key: alias-xapk-${{ github.run_id }}
 
-      - name: Emulator, Installation, Login, Preise
-        if: steps.window.outputs.run == 'true'
+  prices:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pillow
+        run: pip install pillow==13.0.0
+
+      - name: KVM freigeben
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -w /dev/kvm
+
+      - name: XAPK aus dem Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/alias
+          key: alias-xapk-${{ github.run_id }}
+          restore-keys: |
+            alias-xapk-
+
+      - name: Emulator, Anmeldung, Suche
         uses: reactivecircus/android-emulator-runner@v2
         env:
           ALIAS_EMAIL: ${{ secrets.ALIAS_EMAIL }}
@@ -92,6 +118,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ALIAS_XAPK: ${{ github.workspace }}/.cache/alias/alias.xapk
           ALIAS_CI: "1"
+          ALIAS_VM_INDEX: ${{ matrix.index }}
+          ALIAS_SEARCHES: ${{ toJson(matrix.searches) }}
         with:
           api-level: 30
           target: google_apis
@@ -105,4 +133,47 @@ jobs:
           disable-animations: true
           pre-emulator-launch-script: python3 ci/configure_avd.py
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
-          script: python3 ci/run_daily.py
+          script: python3 ci/worker.py
+
+      - name: Verschlüsseltes Artefakt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-${{ matrix.index }}
+          path: .work/artifact/*.enc
+          retention-days: 3
+          if-no-files-found: warn
+
+  save:
+    needs: [plan, prices]
+    if: always() && needs.plan.outputs.run == 'true' && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pillow
+        run: pip install pillow==13.0.0
+
+      - name: Artefakte laden
+        uses: actions/download-artifact@v4
+        with:
+          path: .work/artifacts
+          pattern: vm-*
+
+      - name: Zusammenführen und veröffentlichen
+        env:
+          RESULTS_KEY: ${{ secrets.RESULTS_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALIAS_ARTIFACTS: ${{ github.workspace }}/.work/artifacts
+        run: python3 ci/save_run.py

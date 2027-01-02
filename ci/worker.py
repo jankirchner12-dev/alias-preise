@@ -161,6 +161,8 @@ def main() -> int:
             partial = getattr(exc, "partial_result", None) or {}
             rows.extend(partial.get("rows") or [])
             reason = logout_reason(exc) or (str(exc) if str(exc) else "Suche fehlgeschlagen.")
+            if isinstance(exc, scraper.LoggedOutError):
+                reason = LOGOUT_REASON
             alias_login.screenshot(SHOT)
             stats.append(run_daily.stats_for(number, term, partial, skip))
             if reason == LOGOUT_REASON:

@@ -69,12 +69,18 @@ class ScrapeError(RuntimeError):
         self.public_message = public_message or message
 
 
+class LoggedOutError(ScrapeError):
+    """Alias logged this VM out, locked it, or asked for a security check."""
+
+
 class Node:
-    def __init__(self, text, desc, clazz, clickable, bounds):
+    def __init__(self, text, desc, clazz, clickable, bounds, package="", password=False):
         self.text = (text or "").replace("\n", " ").strip()
         self.desc = (desc or "").strip()
         self.clazz = clazz or ""
         self.clickable = clickable
+        self.package = package or ""
+        self.password = password
         self.x1, self.y1, self.x2, self.y2 = bounds
 
     @property
@@ -141,9 +147,84 @@ def dump_nodes(tmp: Path) -> list[Node]:
                 el.attrib.get("class", ""),
                 el.attrib.get("clickable", "false") == "true",
                 bounds,
+                el.attrib.get("package", ""),
+                el.attrib.get("password", "false") == "true",
             )
         )
+    guard_screen(nodes)
     return nodes
+
+
+def detect_logged_out(nodes: list[Node]) -> bool:
+    """True for login, onboarding, lock and security screens. Not for product names."""
+    if not nodes:
+        return False
+    blob = labels(nodes).lower()
+    packages = {n.package for n in nodes if n.package}
+    if packages and PACKAGE not in packages:
+        return False
+    if any(n.password for n in nodes):
+        return True
+    if "alias or email" in blob or "alias or e-mail" in blob:
+        return True
+    if "sign up" in blob and "sign in" in blob:
+        return True
+    if any(n.label.lower() == "sign in" for n in nodes) and any("EditText" in n.clazz for n in nodes):
+        return True
+    phrases = (
+        "session expired",
+        "log in again",
+        "login again",
+        "unusual activity",
+        "captcha",
+        "account locked",
+        "account suspended",
+        "account blocked",
+    )
+    if any(phrase in blob for phrase in phrases):
+        return True
+    if ("verification" in blob or "verify" in blob) and ("code" in blob or "security" in blob):
+        return True
+    if "blocked" in blob and ("account" in blob or "access" in blob):
+        return True
+    return False
+
+
+def app_in_foreground(nodes: list[Node]) -> bool:
+    packages = {n.package for n in nodes if n.package}
+    if not packages:
+        return True
+    return PACKAGE in packages
+
+
+def guard_screen(nodes: list[Node]) -> None:
+    if detect_logged_out(nodes):
+        raise LoggedOutError("Alias hat diese VM abgemeldet")
+    if nodes and not app_in_foreground(nodes):
+        raise ScrapeError("Alias ist nicht im Vordergrund.")
+
+
+def is_results_list(nodes: list[Node], term: str) -> bool:
+    if not nodes or detect_logged_out(nodes) or not app_in_foreground(nodes):
+        return False
+    want = (term or "").strip().lower()
+    field = next((n for n in nodes if "EditText" in n.clazz), None)
+    if field and want and want in (field.text or "").lower():
+        return True
+    if field and parse_results(nodes):
+        return True
+    if any(n.text == "What do you want to sell?" for n in nodes) and parse_results(nodes):
+        return True
+    return False
+
+
+def confirm_results_list(tmp: Path, term: str) -> list[Node]:
+    nodes = dump_nodes(tmp)
+    if is_results_list(nodes, term):
+        return nodes
+    if detect_logged_out(nodes):
+        raise LoggedOutError("Alias hat diese VM abgemeldet")
+    raise ScrapeError("Die Trefferliste ist nicht mehr sichtbar.")
 
 
 def screencap_bytes() -> bytes:
@@ -456,6 +537,7 @@ def collect_result_cards(tmp: Path, want) -> list[dict]:
         else:
             stagnant = 0
         if stagnant >= 2:
+            confirm_results_list(tmp, "")
             break
         swipe(540, 1750, 540, 780, 450)
         pause(1.2)
@@ -483,6 +565,7 @@ def iter_all_result_cards(tmp: Path, ctx: Optional[dict] = None):
             yield c
         stagnant = stagnant + 1 if added == 0 else 0
         if stagnant >= 3:
+            confirm_results_list(tmp, ctx.get("term", "") if ctx else "")
             if ctx is not None:
                 ctx["reached_end"] = True
             return
@@ -911,6 +994,7 @@ def _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus, refre
         if progress:
             progress(kwargs)
 
+    ctx["term"] = term
     all_mode = is_all(max_items)
     initial_total = None if all_mode else max_items
     initial_message = f"Suche „{term}“ wird vorbereitet"
@@ -929,6 +1013,7 @@ def _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus, refre
     else:
         cards = collect_result_cards(tmp, max_items)
         if not cards:
+            confirm_results_list(tmp, term)
             raise ScrapeError(f"Keine Treffer für „{term}“ gefunden.")
         iterator = iter(cards)
 
@@ -1121,8 +1206,10 @@ def _scrape(term, max_items, out_dir, progress, image_dir, ctx, skip_skus, refre
 
     if all_mode:
         if idx == 0:
+            confirm_results_list(tmp, term)
             raise ScrapeError(f"Keine Treffer für „{term}“ gefunden.")
         if not ctx.get("reached_end") and not ctx.get("limit_reached"):
+            confirm_results_list(tmp, term)
             ctx["reached_end"] = True
         emit(phase="end", message=f"{idx}/{idx} Produkte", current=idx, total=idx)
 

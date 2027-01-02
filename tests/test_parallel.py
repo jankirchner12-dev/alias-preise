@@ -29,7 +29,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(one), 1)
         self.assertEqual(len(three), 3)
         self.assertEqual(len(ten), 10)
-        self.assertEqual(plan.VMS, 10)
+        self.assertEqual(plan.VMS, 13)
+        brands = [
+            "Nike", "Jordan", "Vans", "New Balance", "adidas", "UGG", "On",
+            "Salomon", "Asics", "Timberland", "Hoka", "Puma", "Converse",
+        ]
+        thirteen = plan.distribute([(name, "alle") for name in brands], vms=13)
+        self.assertEqual(len(thirteen), 13)
+        self.assertTrue(all(len(item["searches"]) == 1 for item in thirteen))
+        self.assertEqual([item["searches"][0]["term"] for item in thirteen], brands)
         twelve = plan.distribute([(f"M{i}", "alle") for i in range(12)], vms=10)
         self.assertEqual(len(twelve), 10)
         self.assertEqual(sum(len(item["searches"]) for item in twelve), 12)

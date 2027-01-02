@@ -8,7 +8,7 @@ from pathlib import Path
 
 from suchen import parse_suchen
 
-VMS = 10
+VMS = 13
 
 
 def distribute(searches: list[tuple[str, int | str]], vms: int = VMS) -> list[dict]:

@@ -2,6 +2,16 @@
 # Anzahl ist eine Zahl oder alle (alle Treffer, Sicherheitsgrenze 500)
 # Beispiel:
 # jordan 1; alle
-vans; alle
 Nike; alle
+Jordan; alle
+Vans; alle
+New Balance; alle
 adidas; alle
+UGG; alle
+On; alle
+Salomon; alle
+Asics; alle
+Timberland; alle
+Hoka; alle
+Puma; alle
+Converse; alle

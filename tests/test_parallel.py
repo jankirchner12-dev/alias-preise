@@ -93,6 +93,11 @@ class MergeTests(unittest.TestCase):
         self.assertIn("path: .work/artifact/*.enc", workflow)
         self.assertIn("retention-days: 3", workflow)
         self.assertIn("fail-fast: false", workflow)
+        self.assertIn("bash ci/enable_kvm.sh", workflow)
+        script = (ROOT / "ci" / "enable_kvm.sh").read_text(encoding="utf-8")
+        self.assertIn("udevadm settle", script)
+        self.assertIn("chmod 666", script)
+        self.assertIn('! -w "$dev"', script)
 
 
 if __name__ == "__main__":

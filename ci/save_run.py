@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import chain  # noqa: E402
 import crypto_box  # noqa: E402
 import resume  # noqa: E402
 import run_daily  # noqa: E402
@@ -93,6 +94,32 @@ def merge_vm_results(old_rows, artifacts, expected_terms, now):
     return merged, stats, missing, image_dirs, failure
 
 
+def vm_messages(artifacts: list[dict], expected_vms: int) -> list[str]:
+    messages = []
+    for item in artifacts:
+        if item.get("missing"):
+            messages.append(item.get("reason") or "")
+        else:
+            messages.append(item.get("message") or "")
+    while len(messages) < expected_vms:
+        messages.append("")
+    return messages
+
+
+def write_chain_input(status: str, messages: list[str], expected_vms: int) -> dict:
+    decision = chain.account_stop(status, messages, expected_vms)
+    payload = {
+        "status": status,
+        "vm_messages": messages,
+        "expected_vms": expected_vms,
+        "chain": "weiter" if decision["continue"] else "stopp",
+        "chain_reason": decision["reason"],
+    }
+    run_daily.WORK.mkdir(parents=True, exist_ok=True)
+    chain.INPUT.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return payload
+
+
 def main() -> int:
     run_daily.mask_secrets()
     WORK.mkdir(parents=True, exist_ok=True)
@@ -146,8 +173,16 @@ def main() -> int:
     message = " | ".join(missing)
     if failure:
         shutil.copy2(failure, SHOT)
+    messages = vm_messages(artifacts, len(expected))
+    chain_state = write_chain_input(status, messages, len(expected))
+    chain_fields = {"chain": chain_state["chain"], "chain_reason": chain_state["chain_reason"]}
     if status == "error":
-        run_daily.save_failure(results_key, message or "Kein Schuh gelesen.", "Kein Schuh gelesen.")
+        run_daily.save_failure(
+            results_key,
+            message or "Kein Schuh gelesen.",
+            "Kein Schuh gelesen.",
+            extra_status=chain_fields,
+        )
         return 1
     run_daily.write_plain_outputs(merged, image_dir)
     payload = {
@@ -156,6 +191,8 @@ def main() -> int:
         "searches": len(searches),
         "date": run_daily.berlin_today(),
         "search_stats": stats,
+        "chain": chain_fields["chain"],
+        "chain_reason": chain_fields["chain_reason"],
     }
     extra = {"status.json.enc": PLAIN / "status.json"}
     if partial:

@@ -239,7 +239,7 @@ def publish(date: str, enc_dir: Path, status: str, products: int, searches: int)
         raise SystemExit("Verschlüsselte Ergebnisse konnten nicht auf den Branch results geschrieben werden.")
 
 
-def save_failure(key: str | None, message: str, public_message: str | None = None) -> None:
+def save_failure(key: str | None, message: str, public_message: str | None = None, extra_status: dict | None = None) -> None:
     log(public_message or message)
     if not key:
         log("Kein RESULTS_KEY: Screenshot wird nicht veröffentlicht.")
@@ -252,6 +252,8 @@ def save_failure(key: str | None, message: str, public_message: str | None = Non
         "date": berlin_today(),
         "image": "failure.png" if SHOT.exists() else "",
     }
+    if extra_status:
+        status.update(extra_status)
     (PLAIN / "status.json").write_text(json.dumps(status, ensure_ascii=False), encoding="utf-8")
     extra = {"status.json.enc": PLAIN / "status.json"}
     if SHOT.exists():
